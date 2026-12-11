@@ -3,6 +3,9 @@ import requests
 import pandas as pd
 import matplotlib.pyplot as plt
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 # =====================================================
 # BEÁLLÍTÁSOK
 # =====================================================
@@ -12,15 +15,25 @@ BASE_URL = "https://muranyimate.10be.de/api/v1"
 START = "2026-12-01 00:00"
 END   = "2026-12-11 06:00"
 
-TIMEZONE = "Europe/Budapest"
+TIMEZONE = ZoneInfo("Europe/Budapest")
 
 # =====================================================
-# DÁTUM
+# IDŐKONVERZIÓ
 # =====================================================
 
 def to_ms(text):
-    dt = pd.Timestamp(text, tz=TIMEZONE)
-    return int(dt.timestamp() * 1000)
+    dt = datetime.strptime(
+        text,
+        "%Y-%m-%d %H:%M"
+    )
+
+    dt = dt.replace(
+        tzinfo=TIMEZONE
+    )
+
+    return int(
+        dt.timestamp() * 1000
+    )
 
 start_ms = to_ms(START)
 end_ms = to_ms(END)
@@ -47,14 +60,14 @@ def get_reason_value(reason, key):
     )
 
 # =====================================================
-# LETÖLTŐ
+# NIGHTSCOUT LETÖLTŐ
 # =====================================================
 
 def get_json(endpoint):
 
     print(f"Letöltés: {endpoint}")
 
-    response = requests.get(
+    r = requests.get(
         f"{BASE_URL}/{endpoint}",
         params={
             "find[date][$gte]": start_ms,
@@ -63,68 +76,43 @@ def get_json(endpoint):
         timeout=60
     )
 
-    response.raise_for_status()
+    r.raise_for_status()
 
-    return response.json()
+    return r.json()
 
 # =====================================================
-# PROFIL ELLENŐRZÉS
+# PROFIL SZŰRŐ
 # =====================================================
 
-def profile_is_clean(devicestatus):
+def profile_is_clean(record):
 
-    # profilePercentage
+    pp = record.get("profilePercentage")
 
-    profile_percentage = (
-        devicestatus.get("profilePercentage")
-    )
-
-    if profile_percentage is not None:
+    if pp is not None:
 
         try:
-
-            if abs(
-                float(profile_percentage) - 100
-            ) > 0.01:
-
+            if abs(float(pp) - 100) > 0.01:
                 return False
-
         except:
             pass
 
-    # sensitivityRatio
+    sr = record.get("sensitivityRatio")
 
-    sensitivity_ratio = (
-        devicestatus.get(
-            "sensitivityRatio"
-        )
-    )
-
-    if sensitivity_ratio is not None:
+    if sr is not None:
 
         try:
-
-            if abs(
-                float(sensitivity_ratio) - 1.0
-            ) > 0.001:
-
+            if abs(float(sr) - 1.0) > 0.001:
                 return False
-
         except:
             pass
 
-    # temporaryOverride
-
-    if devicestatus.get(
-        "temporaryOverride"
-    ):
-
+    if record.get("temporaryOverride"):
         return False
 
     return True
 
 # =====================================================
-# ADATOK LETÖLTÉSE
+# ADATOK
 # =====================================================
 
 entries = get_json(
@@ -134,11 +122,6 @@ entries = get_json(
 treatments = get_json(
     "treatments.json"
 )
-
-profiles = requests.get(
-    f"{BASE_URL}/profile.json",
-    timeout=60
-).json()
 
 devicestatus = get_json(
     "devicestatus.json"
@@ -161,14 +144,10 @@ for d in devicestatus:
     if timestamp is None:
         continue
 
-   local_time = (
-    pd.to_datetime(
-        timestamp,
-        unit="ms",
-        utc=True
+    local_time = datetime.fromtimestamp(
+        timestamp / 1000,
+        tz=TIMEZONE
     )
-    .tz_convert(TIMEZONE)
-)
 
     openaps = d.get(
         "openaps",
@@ -185,15 +164,9 @@ for d in devicestatus:
         continue
 
     bg = enacted.get("bg")
-
     iob = enacted.get("IOB")
-
     cob = enacted.get("COB")
-
-    reason = enacted.get(
-        "reason",
-        ""
-    )
+    reason = enacted.get("reason", "")
 
     if bg is None:
         continue
@@ -204,16 +177,14 @@ for d in devicestatus:
     if cob is None:
         continue
 
-    # COB=0
+    # COB = 0
 
     if abs(float(cob)) > 0.0001:
-
         continue
 
-    # PROFIL=100%
+    # Profil = 100%
 
     if not profile_is_clean(d):
-
         continue
 
     dev = get_reason_value(
@@ -236,26 +207,31 @@ for d in devicestatus:
         {
             "timestamp": local_time,
 
-            "BG_mmol":
-                float(bg) / 18.0,
+            "slot":
+
+            local_time.strftime(
+                "%H:%M"
+            ),
+
+            "BG":
+
+            float(bg) / 18.0,
 
             "IOB":
-                float(iob),
 
-            "DEV":
-                float(dev),
+            float(iob),
 
             "DEV5":
-                float(dev) / 6.0,
+
+            float(dev) / 6.0,
 
             "BGI":
-                float(bgi)
+
+            float(bgi)
         }
     )
 
-df = pd.DataFrame(
-    records
-)
+df = pd.DataFrame(records)
 
 print(
     "Szűrés után:",
@@ -263,25 +239,27 @@ print(
     "rekord"
 )
 
-# =====================================================
-# 5 PERCES ÁTLAG
-# =====================================================
+if len(df) == 0:
 
-df["slot"] = (
-    df["timestamp"]
-      .dt.floor("5min")
-      .dt.strftime("%H:%M")
-)
+    print(
+        "Nincs szűrés után adat!"
+    )
+
+    quit()
+
+# =====================================================
+# ÁTLAG
+# =====================================================
 
 avg = (
     df.groupby("slot")
       .agg(
-            {
-                "BG_mmol": "mean",
-                "IOB": "mean",
-                "DEV5": "mean",
-                "BGI": "mean"
-            }
+          {
+              "BG":"mean",
+              "IOB":"mean",
+              "DEV5":"mean",
+              "BGI":"mean"
+          }
       )
       .reset_index()
 )
@@ -292,14 +270,14 @@ print(
 )
 
 # =====================================================
-# SKÁLÁZÁS
+# SKÁLA
 # =====================================================
 
 right_max = max(
-    abs(avg["DEV5"].min()),
     abs(avg["DEV5"].max()),
-    abs(avg["BGI"].min()),
-    abs(avg["BGI"].max())
+    abs(avg["DEV5"].min()),
+    abs(avg["BGI"].max()),
+    abs(avg["BGI"].min())
 )
 
 # =====================================================
@@ -312,13 +290,15 @@ fig, ax_left = plt.subplots(
 
 ax_right = ax_left.twinx()
 
-x = range(len(avg))
+x = range(
+    len(avg)
+)
 
 # BG
 
 ax_left.plot(
     x,
-    avg["BG_mmol"],
+    avg["BG"],
     color="royalblue",
     linewidth=3,
     label="BG"
@@ -339,8 +319,8 @@ ax_left.plot(
 ax_right.bar(
     x,
     avg["DEV5"],
-    alpha=0.45,
     color="seagreen",
+    alpha=0.4,
     label="DEV / 6"
 )
 
@@ -349,8 +329,8 @@ ax_right.bar(
 ax_right.plot(
     x,
     avg["BGI"],
-    linewidth=2.5,
     color="purple",
+    linewidth=2.5,
     label="BGI"
 )
 
@@ -379,45 +359,46 @@ ax_left.set_xticklabels(
 )
 
 ax_left.set_ylabel(
-    "BG (mmol/L) / IOB (U)"
+    "BG (mmol/L)  |  IOB (U)"
 )
 
 ax_right.set_ylabel(
-    "BGI és DEV/6 (mmol/L / 5 perc)"
+    "DEV/6 és BGI"
 )
 
 ax_left.set_title(
-    "Tipikus hajnal\n"
-    "COB=0, profil=100%"
+    "Tipikus hajnal\nCOB=0, profil=100%"
 )
 
 ax_left.grid(
     alpha=0.25
 )
 
-left_lines, left_names = (
+l1,n1 = (
     ax_left.get_legend_handles_labels()
 )
 
-right_lines, right_names = (
+l2,n2 = (
     ax_right.get_legend_handles_labels()
 )
 
 ax_left.legend(
-    left_lines + right_lines,
-    left_names + right_names,
+    l1+l2,
+    n1+n2,
     loc="upper right"
 )
 
 plt.tight_layout()
 
+outfile = "tipikus_hajnal_DEV6_BGI.png"
+
 plt.savefig(
-    "tipikus_hajnal_DEV6_BGI.png",
+    outfile,
     dpi=300
 )
 
-plt.show()
-
 print()
-print("Mentve:")
-print("tipikus_hajnal_DEV6_BGI.png")
+print(
+    "Mentve:",
+    outfile
+)
