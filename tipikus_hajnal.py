@@ -162,15 +162,13 @@ for d in devicestatus:
         continue
 
     local_time = (
-        pd.Timestamp(
-            timestamp,
-            unit="ms",
-            utc=True
-        )
-        .tz_convert(
-            TIMEZONE
-        )
+    pd.to_datetime(
+        timestamp,
+        unit="ms"
     )
+    .tz_localize("UTC")
+    .tz_convert(TIMEZONE)
+)
 
     openaps = d.get(
         "openaps",
