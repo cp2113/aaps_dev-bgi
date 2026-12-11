@@ -161,12 +161,12 @@ for d in devicestatus:
     if timestamp is None:
         continue
 
-    local_time = (
+   local_time = (
     pd.to_datetime(
         timestamp,
-        unit="ms"
+        unit="ms",
+        utc=True
     )
-    .tz_localize("UTC")
     .tz_convert(TIMEZONE)
 )
 
