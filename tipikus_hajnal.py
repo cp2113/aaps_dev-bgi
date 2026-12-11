@@ -127,6 +127,10 @@ devicestatus = get_json(
     "devicestatus.json"
 )
 
+import json
+print(json.dumps(devicestatus[0], indent=2))
+quit()
+
 print()
 print("Letöltés kész")
 print()
