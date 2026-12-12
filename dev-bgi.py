@@ -180,9 +180,6 @@ def fetch(endpoint, field, lo, hi):
                     f"{endpoint}: túl sok lekérdezési oldal"
                 )
 
-            # Szándékosan nincs:
-            # if len(batch) < PAGE_SIZE: break
-
         daily_counts[day.strftime("%Y-%m-%d")] = day_count
 
         print(
@@ -348,6 +345,7 @@ def main():
     left.plot(x, avg['IOB'], color='deeppink', lw=2.5, label='IOB', zorder=3)
     right.plot(x, avg['negative_bgi'], color='purple', lw=2.6, label='-BGI', zorder=4)
     left.axhline(0, color='gray', lw=0.9, ls='--', alpha=0.6, zorder=2)
+    left.axhline(5.5, color='royalblue', lw=0.9, ls='--', alpha=0.35, zorder=2)
 
     left.set_xlim(START_HOUR - .05, END_HOUR + .05)
     left.set_xticks(np.arange(START_HOUR, END_HOUR + .01, .5))
