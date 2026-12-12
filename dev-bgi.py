@@ -436,11 +436,21 @@ def main():
     left.grid(alpha=.17)
     a, al = left.get_legend_handles_labels()
     b, bl = right.get_legend_handles_labels()
-    left.legend(a+b, al+bl, loc='upper right')
-    left.set_title(f'Tipikus hajnal | {START_DATE} - {END_DATE} | COB=0, profil 100%\n'
-                   f'{len(df)} rekord, {df.date.nunique()} nap, {len(avg)} ötperces pont')
+    left.legend(
+        a + b, al + bl,
+        loc='lower center',
+        bbox_to_anchor=(0.5, 1.01),
+        ncol=len(a + b),
+        frameon=True,
+        fontsize=9
+    )
+    left.set_title(
+        f'Tipikus hajnal | {START_DATE} - {END_DATE} | COB=0, profil 100%\n'
+        f'{len(df)} rekord, {df.date.nunique()} nap, {len(avg)} ötperces pont',
+        pad=38
+    )
     fig.tight_layout()
-    fig.savefig(OUTPUT_PNG, dpi=200)
+    fig.savefig(OUTPUT_PNG, dpi=200, bbox_inches='tight')
     plt.close(fig)
     print('Mentve:', OUTPUT_PNG, OUTPUT_CSV, OUTPUT_AVG_CSV)
 
