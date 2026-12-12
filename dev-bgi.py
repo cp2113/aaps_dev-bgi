@@ -20,7 +20,7 @@ import requests
 NS_URL = 'https://muranyimate.10be.de'  # Nightscout cím, /api/v1 nélkül
 API_TOKEN = os.getenv('NS_API_TOKEN', '')  # privát NS esetén token környezeti változó
 START_DATE = '2026.12.02'  # beleértve
-END_DATE = '2026.12.02'    # beleértve
+END_DATE = '2026.12.11'    # beleértve
 TIMEZONE = 'Europe/Budapest'
 START_HOUR = 0
 END_HOUR = 23             # 06:00 már nem tartozik bele
