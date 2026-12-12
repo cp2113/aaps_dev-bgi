@@ -149,30 +149,31 @@ def main():
     entries = fetch('entries', 'date', lo, hi)
     treatments = fetch('treatments', 'date', history_lo, hi)
     profiles = fetch('profile', 'date', history_lo, hi)
-    devices = fetch('devicestatus', 'date', lo, hi)
-    from collections import Counter
+        devices = fetch('devicestatus', 'date', lo, hi)
 
-daily_counts = Counter()
+    # Letöltött rekordok száma naponként
+    daily_counts = Counter()
 
-for d in devices:
-    timestamp = d.get("date")
+    for d in devices:
+        timestamp = d.get("date")
 
-    if timestamp is None:
-        continue
+        if timestamp is None:
+            continue
 
-    day = datetime.fromtimestamp(
-        timestamp / 1000,
-        TZ
-    ).strftime("%Y-%m-%d")
+        day = datetime.fromtimestamp(
+            timestamp / 1000,
+            TZ
+        ).strftime("%Y-%m-%d")
 
-    daily_counts[day] += 1
+        daily_counts[day] += 1
 
-print("\nLETÖLTÖTT DEVICESTATUS REKORDOK NAPONKÉNT:")
+    print("\nLETÖLTÖTT DEVICESTATUS REKORDOK NAPONKÉNT:")
 
-for day in sorted(daily_counts):
-    print(day, daily_counts[day])
+    for day in sorted(daily_counts):
+        print(day, daily_counts[day])
 
-print()
+    print()
+
     print('Profildefiníciók:', len(profiles), '| SGV rekordok:', len(entries))
 
     events = build_switches(treatments)
