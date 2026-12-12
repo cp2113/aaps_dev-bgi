@@ -311,4 +311,4 @@ def main():
     profiles = []
     devices = fetch('devicestatus', 'created_at', lo, hi)
     from collections import Counter as _Counter
-    daily =
+    daily = df.groupby(['date', 'slot'], as_index=False)[columns].mean()
