@@ -25,6 +25,7 @@ TIMEZONE = 'Europe/Budapest'
 START_HOUR = 0
 END_HOUR = 12            # már nem tartozik bele
 SLOT_MINUTES = 5
+GAP_BREAK_MINUTES = 15   # ennél nagyobb időrésnél megszakítjuk a vonalakat
 PAGE_SIZE = 500
 OUTPUT_PNG = 'tipikus_hajnal_DEV6_BGI.png'
 OUTPUT_CSV = 'szurt_hajnali_adatok.csv'
@@ -240,6 +241,62 @@ def active_profile(ms, events, times):
     return event
 
 
+def collect_non100_spans(devices, events, times, lo, hi, tz, start_hour, end_hour, slot_minutes):
+    """Összegyűjti azokat az időszakokat (órában), ahol a profil nem 100%-os."""
+    non100_slots = set()
+    for d in devices:
+        ms = numeric(d.get('date'))
+        if ms is None or not (lo <= ms < hi):
+            continue
+        stamp = datetime.fromtimestamp(ms / 1000, tz)
+        if not (start_hour <= stamp.hour < end_hour):
+            continue
+        profile = active_profile(ms, events, times)
+        if profile is not None and abs(profile[1] - 100) > 0.01:
+            slot = stamp.hour * 60 + (stamp.minute // slot_minutes) * slot_minutes
+            non100_slots.add(slot)
+
+    if not non100_slots:
+        return []
+
+    sorted_slots = sorted(non100_slots)
+    spans = []
+    span_start = sorted_slots[0]
+    span_end = span_start + slot_minutes
+
+    for slot in sorted_slots[1:]:
+        if slot <= span_end + slot_minutes:
+            span_end = max(span_end, slot + slot_minutes)
+        else:
+            spans.append((span_start / 60.0, span_end / 60.0))
+            span_start = slot
+            span_end = slot + slot_minutes
+
+    spans.append((span_start / 60.0, span_end / 60.0))
+    return spans
+
+
+def insert_gap_breaks(avg_df, value_cols, max_gap_minutes):
+    """Ha két pont között max_gap_minutes-nél nagyobb a rés, NaN sort szúr be."""
+    if avg_df.empty or len(avg_df) < 2:
+        return avg_df.copy()
+
+    rows = []
+    records = avg_df.to_dict('records')
+    for idx, rec in enumerate(records):
+        if idx > 0:
+            prev_slot = records[idx - 1]['slot']
+            curr_slot = rec['slot']
+            if (curr_slot - prev_slot) > max_gap_minutes:
+                nan_row = {'slot': prev_slot + SLOT_MINUTES}
+                for col in value_cols:
+                    nan_row[col] = np.nan
+                rows.append(nan_row)
+        rows.append(rec)
+
+    return pd.DataFrame(rows)
+
+
 def main():
     start = parse_day(START_DATE)
     end = parse_day(END_DATE) + timedelta(days=1)
@@ -260,6 +317,10 @@ def main():
 
     events = build_switches(treatments)
     times = [e[0] for e in events]
+    non100_spans = collect_non100_spans(
+        devices, events, times, lo, hi, TZ, START_HOUR, END_HOUR, SLOT_MINUTES
+    )
+
     stats = Counter()
     kept = []
     for d in devices:
@@ -336,14 +397,24 @@ def main():
     avg['ido'] = avg['slot'].map(lambda m: f'{int(m)//60:02d}:{int(m)%60:02d}')
     avg.to_csv(OUTPUT_AVG_CSV, index=False, encoding='utf-8-sig')
 
+    plot_df = insert_gap_breaks(avg, ['BG', 'IOB', 'DEV5', 'negative_bgi'], GAP_BREAK_MINUTES)
+
     fig, left = plt.subplots(figsize=(16, 7))
     right = left.twinx()
-    x = avg['slot'] / 60
-    right.bar(x, avg['DEV5'], width=SLOT_MINUTES / 60 * .82,
+    x = plot_df['slot'] / 60
+
+    for idx, (span_start, span_end) in enumerate(non100_spans):
+        left.axvspan(
+            span_start, span_end,
+            color='lightgray', alpha=0.35, zorder=0,
+            label='kizárva: profil ≠ 100%' if idx == 0 else '_nolegend_'
+        )
+
+    right.bar(x, plot_df['DEV5'], width=SLOT_MINUTES / 60 * .82,
               color='#76ad93', edgecolor='#52695d', alpha=.65, label='DEV / 6', zorder=1)
-    left.plot(x, avg['BG'], color='royalblue', lw=2.8, label='BG', zorder=3)
-    left.plot(x, avg['IOB'], color='deeppink', lw=2.5, label='IOB', zorder=3)
-    right.plot(x, avg['negative_bgi'], color='purple', lw=2.6, label='-BGI', zorder=4)
+    left.plot(x, plot_df['BG'], color='royalblue', lw=2.8, label='BG', zorder=3)
+    left.plot(x, plot_df['IOB'], color='deeppink', lw=2.5, label='IOB', zorder=3)
+    right.plot(x, plot_df['negative_bgi'], color='purple', lw=2.6, label='-BGI', zorder=4)
     left.axhline(0, color='gray', lw=0.9, ls='--', alpha=0.6, zorder=2)
     left.axhline(5.5, color='royalblue', lw=0.9, ls='--', alpha=0.35, zorder=2)
 
