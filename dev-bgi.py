@@ -19,11 +19,11 @@ import requests
 # ===================== BEÁLLÍTÁSOK =====================
 NS_URL = 'https://muranyimate.10be.de'  # Nightscout cím, /api/v1 nélkül
 API_TOKEN = os.getenv('NS_API_TOKEN', '')  # privát NS esetén token környezeti változó
-START_DATE = '2026.12.12'  # beleértve
+START_DATE = '2026.12.02'  # beleértve
 END_DATE = '2026.12.12'    # beleértve
 TIMEZONE = 'Europe/Budapest'
 START_HOUR = 0
-END_HOUR = 12            # már nem tartozik bele
+END_HOUR = 24            # már nem tartozik bele
 SLOT_MINUTES = 5
 GAP_BREAK_MINUTES = 15   # ennél nagyobb időrésnél megszakítjuk a vonalakat
 PAGE_SIZE = 500
