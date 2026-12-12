@@ -46,61 +46,155 @@ def to_ms(value):
 
 
 def fetch(endpoint, field, lo, hi):
-    """Nightscout ISO created_at alapú lekérdezés, időbélyeges lapozással.
-    A válaszban a date mező alapján is ellenőrizzük az időintervallumot.
-    """
-    from datetime import timezone
-    def iso(ms):
-        return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
-    url = NS_URL.rstrip('/') + '/api/v1/' + endpoint + '.json'
-    result, seen = [], set()
-    upper = int(hi)
-    pages = 0
-    while upper > lo:
-        params = {
-            'find[created_at][$gte]': iso(lo),
-            'find[created_at][$lt]': iso(upper),
-            'sort[created_at]': -1,
-            'count': PAGE_SIZE
-        }
-        response = session.get(url, params=params, timeout=90)
-        response.raise_for_status()
-        batch = response.json()
-        if not isinstance(batch, list):
-            raise ValueError(endpoint + ': a válasz nem JSON lista.')
-        if not batch:
-            break
-        stamps = []
-        for item in batch:
-            created = item.get('created_at')
-            if not created:
-                continue
-            try:
-                created_ms = int(datetime.fromisoformat(str(created).replace('Z', '+00:00')).timestamp() * 1000)
-            except (ValueError, TypeError):
-                continue
-            if not (lo <= created_ms < upper):
-                continue
-            stamps.append(created_ms)
-            # Elsősorban a mérés idejét vesszük figyelembe, ha van.
-            measured = numeric(item.get('date'))
-            if measured is not None and not (lo <= measured < hi):
-                continue
-            key = str(item.get('_id') or item.get('identifier') or (created, repr(item)))
-            if key not in seen:
+    from datetime import timezone, timedelta
+    from collections import Counter
+
+    url = NS_URL.rstrip("/") + "/api/v1/" + endpoint + ".json"
+
+    def to_iso(ms):
+        return datetime.fromtimestamp(
+            ms / 1000,
+            timezone.utc
+        ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def from_iso(value):
+        try:
+            return int(
+                datetime.fromisoformat(
+                    str(value).replace("Z", "+00:00")
+                ).timestamp() * 1000
+            )
+        except (ValueError, TypeError):
+            return None
+
+    result = []
+    seen = set()
+    daily_counts = Counter()
+
+    start_local = datetime.fromtimestamp(lo / 1000, TZ)
+    end_local = datetime.fromtimestamp(hi / 1000, TZ)
+
+    day = start_local.replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+
+    print(f"\nNapi letöltés: {endpoint}")
+
+    while day < end_local:
+
+        next_day = day + timedelta(days=1)
+
+        day_start = max(lo, to_ms(day))
+        day_end = min(hi, to_ms(next_day))
+
+        upper = day_end
+        day_count = 0
+        pages = 0
+
+        while upper > day_start:
+
+            params = {
+                "find[created_at][$gte]": to_iso(day_start),
+                "find[created_at][$lt]": to_iso(upper),
+                "sort[created_at]": -1,
+                "count": PAGE_SIZE
+            }
+
+            response = session.get(
+                url,
+                params=params,
+                timeout=90
+            )
+
+            response.raise_for_status()
+
+            batch = response.json()
+
+            if not isinstance(batch, list):
+                raise ValueError(
+                    f"{endpoint}: hibás Nightscout válasz"
+                )
+
+            if not batch:
+                break
+
+            timestamps = []
+
+            for item in batch:
+
+                created_ms = from_iso(
+                    item.get("created_at")
+                )
+
+                if created_ms is None:
+                    continue
+
+                if not day_start <= created_ms < upper:
+                    continue
+
+                timestamps.append(created_ms)
+
+                measured_ms = numeric(item.get("date"))
+
+                # Ha van mérési idő, annak is a teljes
+                # lekérdezési intervallumba kell esnie.
+                if measured_ms is not None:
+                    if not lo <= measured_ms < hi:
+                        continue
+
+                key = str(
+                    item.get("_id")
+                    or item.get("identifier")
+                    or (item.get("created_at"), repr(item))
+                )
+
+                if key in seen:
+                    continue
+
                 seen.add(key)
                 result.append(item)
-        if not stamps:
-            raise RuntimeError(endpoint + ': a created_at szűrés nem halad.')
-        oldest = min(stamps)
-        if oldest >= upper:
-            raise RuntimeError(endpoint + ': lapozási hiba.')
-        upper = oldest
-        pages += 1
-        if pages > 2000:
-            raise RuntimeError(endpoint + ': túl sok lekérdezési oldal.')
-            print(f'{endpoint}: {len(result)} rekord')
+                day_count += 1
+
+            if not timestamps:
+                raise RuntimeError(
+                    f"{endpoint}: a lapozás nem halad "
+                    f"({day:%Y-%m-%d})"
+                )
+
+            oldest = min(timestamps)
+
+            if oldest >= upper:
+                raise RuntimeError(
+                    f"{endpoint}: hibás lapozási időbélyeg"
+                )
+
+            # A következő lekérdezés a legrégebbi
+            # visszakapott rekord előtt folytatódik.
+            upper = oldest
+
+            pages += 1
+
+            if pages > 2000:
+                raise RuntimeError(
+                    f"{endpoint}: túl sok lekérdezési oldal"
+                )
+
+            # Szándékosan nincs:
+            # if len(batch) < PAGE_SIZE: break
+
+        daily_counts[day.strftime("%Y-%m-%d")] = day_count
+
+        print(
+            f"  {day:%Y-%m-%d}: "
+            f"{day_count} rekord"
+        )
+
+        day = next_day
+
+    print("-" * 40)
+    print(f"{endpoint}: összesen {len(result)} rekord\n")
+
     return result
 
 
