@@ -347,15 +347,23 @@ def main():
     left.plot(x, avg['BG'], color='royalblue', lw=2.8, label='BG', zorder=3)
     left.plot(x, avg['IOB'], color='deeppink', lw=2.5, label='IOB', zorder=3)
     right.plot(x, avg['negative_bgi'], color='purple', lw=2.6, label='-BGI', zorder=4)
+    left.axhline(0, color='gray', lw=0.9, ls='--', alpha=0.6, zorder=2)
+
     left.set_xlim(START_HOUR - .05, END_HOUR + .05)
     left.set_xticks(np.arange(START_HOUR, END_HOUR + .01, .5))
     left.set_xticklabels([f'{int(h):02d}:{int(round((h%1)*60)):02d}'
                           for h in np.arange(START_HOUR, END_HOUR + .01, .5)], rotation=45)
     left.set_ylabel('BG (mmol/L) / IOB (E)')
     right.set_ylabel('DEV/6 és -BGI (mmol/L / 5 perc)')
-    left.set_ylim(min(-.4, float(avg['IOB'].min())-.3), max(8, float(avg['BG'].max())+.5))
+
+    raw_left_lo = min(-.4, float(avg['IOB'].min()) - .3)
+    raw_left_hi = max(8.0, float(avg['BG'].max()) + .5)
+    left_abs = max(abs(raw_left_lo), abs(raw_left_hi))
+    left.set_ylim(-left_abs, left_abs)
+
     bound = max(.1, float(avg[['DEV5', 'negative_bgi']].abs().max().max()) * 1.15)
     right.set_ylim(-bound, bound)
+
     left.grid(alpha=.17)
     a, al = left.get_legend_handles_labels()
     b, bl = right.get_legend_handles_labels()
