@@ -12,8 +12,8 @@ from zoneinfo import ZoneInfo
 
 BASE_URL = "https://muranyimate.10be.de/api/v1"
 
-START = "2026-12-01 00:00"
-END   = "2026-12-11 06:00"
+START = "2026-12-12 00:00"
+END   = "2026-12-12 06:00"
 
 TIMEZONE = ZoneInfo("Europe/Budapest")
 
