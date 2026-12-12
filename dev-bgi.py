@@ -100,9 +100,7 @@ def fetch(endpoint, field, lo, hi):
         pages += 1
         if pages > 2000:
             raise RuntimeError(endpoint + ': túl sok lekérdezési oldal.')
-        if len(batch) < PAGE_SIZE:
-            break
-    print(f'{endpoint}: {len(result)} rekord')
+            print(f'{endpoint}: {len(result)} rekord')
     return result
 
 
