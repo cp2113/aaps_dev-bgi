@@ -1,408 +1,229 @@
+"""Nightscout hajnali BG/IOB/DEV/BGI elemzés. Python 3.9+.
+Telepítés: pip install requests pandas matplotlib
+Futtatás: python tipikus_hajnal.py
+"""
+import os
 import re
-import requests
-import pandas as pd
-import matplotlib.pyplot as plt
-
-from datetime import datetime
+from bisect import bisect_right
+from collections import Counter
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-# =====================================================
-# BEÁLLÍTÁSOK
-# =====================================================
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import requests
 
-BASE_URL = "https://muranyimate.10be.de/api/v1"
+# ===================== BEÁLLÍTÁSOK =====================
+NS_URL = 'https://muranyimate.10be.de'  # Nightscout cím, /api/v1 nélkül
+API_TOKEN = os.getenv('NS_API_TOKEN', '')  # privát NS esetén token környezeti változó
+START_DATE = '2026.12.01'  # beleértve
+END_DATE = '2026.12.11'    # beleértve
+TIMEZONE = 'Europe/Budapest'
+START_HOUR = 0
+END_HOUR = 6             # 06:00 már nem tartozik bele
+SLOT_MINUTES = 5
+PAGE_SIZE = 500
+OUTPUT_PNG = 'tipikus_hajnal_DEV6_BGI.png'
+OUTPUT_CSV = 'szurt_hajnali_adatok.csv'
+OUTPUT_AVG_CSV = 'otperces_atlagok.csv'
+# ======================================================
 
-START = "2026-12-12 00:00"
-END   = "2026-12-12 06:00"
+TZ = ZoneInfo(TIMEZONE)
+session = requests.Session()
+if API_TOKEN:
+    session.headers['Authorization'] = 'Bearer ' + API_TOKEN
 
-TIMEZONE = ZoneInfo("Europe/Budapest")
 
-# =====================================================
-# IDŐKONVERZIÓ
-# =====================================================
+def parse_day(value):
+    return datetime.strptime(value, '%Y.%m.%d').replace(tzinfo=TZ)
 
-def to_ms(text):
-    dt = datetime.strptime(
-        text,
-        "%Y-%m-%d %H:%M"
-    )
 
-    dt = dt.replace(
-        tzinfo=TIMEZONE
-    )
+def to_ms(value):
+    return int(value.timestamp() * 1000)
 
-    return int(
-        dt.timestamp() * 1000
-    )
 
-start_ms = to_ms(START)
-end_ms = to_ms(END)
+def fetch(endpoint, field, lo, hi):
+    """Lapozás: a Nightscout alapértelmezett rekordlimitje nem vágja le az adatokat."""
+    result = []
+    skip = 0
+    url = NS_URL.rstrip('/') + '/api/v1/' + endpoint + '.json'
+    while True:
+        params = {'find[' + field + '][$gte]': lo,
+                  'find[' + field + '][$lt]': hi,
+                  'count': PAGE_SIZE, 'skip': skip}
+        response = session.get(url, params=params, timeout=90)
+        response.raise_for_status()
+        batch = response.json()
+        if not isinstance(batch, list):
+            raise ValueError(endpoint + ': a válasz nem JSON lista. Ellenőrizd a hozzáférést.')
+        result.extend(batch)
+        if len(batch) < PAGE_SIZE:
+            break
+        skip += len(batch)
+        if skip > 200000:
+            raise RuntimeError('Túl sok rekord: ellenőrizd az időintervallumot.')
+    print(f'{endpoint}: {len(result)} rekord')
+    return result
 
-# =====================================================
-# REASON PARSER
-# =====================================================
 
-def get_reason_value(reason, key):
+def reason_number(reason, name):
+    match = re.search(r'\b' + re.escape(name) + r'\s*:\s*([+-]?\d+(?:[.,]\d+)?)',
+                      reason or '', re.IGNORECASE)
+    return float(match.group(1).replace(',', '.')) if match else None
 
-    if not reason:
+
+def numeric(value):
+    try:
+        x = float(str(value).replace(',', '.'))
+        return x if np.isfinite(x) else None
+    except (ValueError, TypeError):
         return None
 
-    m = re.search(
-        rf"{key}:\s*([+-]?\d+(?:[.,]\d+)?)",
-        reason
-    )
 
-    if not m:
+def build_switches(treatments):
+    events = []
+    for t in treatments:
+        if t.get('eventType') != 'Profile Switch':
+            continue
+        stamp = numeric(t.get('date'))
+        pct = numeric(t.get('percentage'))
+        if stamp is None or pct is None:
+            continue
+        events.append((int(stamp), pct, numeric(t.get('duration')) or 0,
+                       t.get('profile') or t.get('originalProfileName') or ''))
+    events.sort(key=lambda e: e[0])
+    return events
+
+
+def active_profile(ms, events, times):
+    """Időben legutóbbi profilváltás; lejárt ideiglenes módosítás után
+    a legutóbbi állandó profilra áll vissza. Ismeretlen előzmény: kizárás.
+    """
+    i = bisect_right(times, ms) - 1
+    if i < 0:
         return None
-
-    return float(
-        m.group(1).replace(",", ".")
-    )
-
-# =====================================================
-# NIGHTSCOUT LETÖLTŐ
-# =====================================================
-
-def get_json(endpoint):
-
-    print(f"Letöltés: {endpoint}")
-
-    r = requests.get(
-        f"{BASE_URL}/{endpoint}",
-        params={
-            "find[date][$gte]": start_ms,
-            "find[date][$lte]": end_ms
-        },
-        timeout=60
-    )
-
-    r.raise_for_status()
-
-    return r.json()
-
-# =====================================================
-# PROFIL SZŰRŐ
-# =====================================================
-
-def profile_is_clean(record):
-
-    pp = record.get("profilePercentage")
-
-    if pp is not None:
-
-        try:
-            if abs(float(pp) - 100) > 0.01:
-                return False
-        except:
-            pass
-
-    sr = record.get("sensitivityRatio")
-
-    if sr is not None:
-
-        try:
-            if abs(float(sr) - 1.0) > 0.001:
-                return False
-        except:
-            pass
-
-    if record.get("temporaryOverride"):
-        return False
-
-    return True
-
-# =====================================================
-# ADATOK
-# =====================================================
-
-entries = get_json(
-    "entries.json"
-)
-
-treatments = get_json(
-    "treatments.json"
-)
-
-devicestatus = get_json(
-    "devicestatus.json"
-)
-
-import json
-print(json.dumps(devicestatus[0], indent=2))
-quit()
-
-print()
-print("Letöltés kész")
-print()
-
-# =====================================================
-# SZŰRÉS
-# =====================================================
-
-records = []
-
-for d in devicestatus:
-
-    timestamp = d.get("date")
-
-    if timestamp is None:
-        continue
-
-    local_time = datetime.fromtimestamp(
-        timestamp / 1000,
-        tz=TIMEZONE
-    )
-
-    openaps = d.get(
-        "openaps",
-        {}
-    )
-
-    enacted = (
-        openaps.get("enacted")
-        or
-        openaps.get("suggested")
-    )
-
-    if not enacted:
-        continue
-
-    bg = enacted.get("bg")
-    iob = enacted.get("IOB")
-    cob = enacted.get("COB")
-    reason = enacted.get("reason", "")
-
-    if bg is None:
-        continue
-
-    if iob is None:
-        continue
-
-    if cob is None:
-        continue
-
-    # COB = 0
-
-    if abs(float(cob)) > 0.0001:
-        continue
-
-    # Profil = 100%
-
-    if not profile_is_clean(d):
-        continue
-
-    dev = get_reason_value(
-        reason,
-        "Dev"
-    )
-
-    bgi = get_reason_value(
-        reason,
-        "BGI"
-    )
-
-    if dev is None:
-        continue
-
-    if bgi is None:
-        continue
-
-    records.append(
-        {
-            "timestamp": local_time,
-
-            "slot":
-
-            local_time.strftime(
-                "%H:%M"
-            ),
-
-            "BG":
-
-            float(bg) / 18.0,
-
-            "IOB":
-
-            float(iob),
-
-            "DEV5":
-
-            float(dev) / 6.0,
-
-            "BGI":
-
-            float(bgi)
-        }
-    )
-
-df = pd.DataFrame(records)
-
-print(
-    "Szűrés után:",
-    len(df),
-    "rekord"
-)
-
-if len(df) == 0:
-
-    print(
-        "Nincs szűrés után adat!"
-    )
-
-    quit()
-
-# =====================================================
-# ÁTLAG
-# =====================================================
-
-avg = (
-    df.groupby("slot")
-      .agg(
-          {
-              "BG":"mean",
-              "IOB":"mean",
-              "DEV5":"mean",
-              "BGI":"mean"
-          }
-      )
-      .reset_index()
-)
-
-print(
-    "5 perces pontok:",
-    len(avg)
-)
-
-# =====================================================
-# SKÁLA
-# =====================================================
-
-right_max = max(
-    abs(avg["DEV5"].max()),
-    abs(avg["DEV5"].min()),
-    abs(avg["BGI"].max()),
-    abs(avg["BGI"].min())
-)
-
-# =====================================================
-# GRAFIKON
-# =====================================================
-
-fig, ax_left = plt.subplots(
-    figsize=(16,8)
-)
-
-ax_right = ax_left.twinx()
-
-x = range(
-    len(avg)
-)
-
-# BG
-
-ax_left.plot(
-    x,
-    avg["BG"],
-    color="royalblue",
-    linewidth=3,
-    label="BG"
-)
-
-# IOB
-
-ax_left.plot(
-    x,
-    avg["IOB"],
-    color="deeppink",
-    linewidth=2,
-    label="IOB"
-)
-
-# DEV/6
-
-ax_right.bar(
-    x,
-    avg["DEV5"],
-    color="seagreen",
-    alpha=0.4,
-    label="DEV / 6"
-)
-
-# BGI
-
-ax_right.plot(
-    x,
-    avg["BGI"],
-    color="purple",
-    linewidth=2.5,
-    label="BGI"
-)
-
-ax_right.set_ylim(
-    -right_max * 1.15,
-     right_max * 1.15
-)
-
-tick_positions = list(
-    range(
-        0,
-        len(avg),
-        6
-    )
-)
-
-ax_left.set_xticks(
-    tick_positions
-)
-
-ax_left.set_xticklabels(
-    avg["slot"].iloc[
-        tick_positions
-    ],
-    rotation=45
-)
-
-ax_left.set_ylabel(
-    "BG (mmol/L)  |  IOB (U)"
-)
-
-ax_right.set_ylabel(
-    "DEV/6 és BGI"
-)
-
-ax_left.set_title(
-    "Tipikus hajnal\nCOB=0, profil=100%"
-)
-
-ax_left.grid(
-    alpha=0.25
-)
-
-l1,n1 = (
-    ax_left.get_legend_handles_labels()
-)
-
-l2,n2 = (
-    ax_right.get_legend_handles_labels()
-)
-
-ax_left.legend(
-    l1+l2,
-    n1+n2,
-    loc="upper right"
-)
-
-plt.tight_layout()
-
-outfile = "tipikus_hajnal_DEV6_BGI.png"
-
-plt.savefig(
-    outfile,
-    dpi=300
-)
-
-print()
-print(
-    "Mentve:",
-    outfile
-)
+    event = events[i]
+    if event[2] > 0 and ms >= event[0] + event[2] * 60000:
+        for j in range(i - 1, -1, -1):
+            if events[j][2] == 0:
+                return events[j]
+        return None
+    return event
+
+
+def main():
+    start = parse_day(START_DATE)
+    end = parse_day(END_DATE) + timedelta(days=1)
+    if end <= start:
+        raise ValueError('A záródátum nem lehet korábbi a kezdődátumnál.')
+    lo, hi = to_ms(start), to_ms(end)
+    # A korábbi profilváltások szükségesek a tartomány eleji profil állapotához.
+    history_lo = to_ms(start - timedelta(days=90))
+    print('Lekérdezés:', START_DATE, '-', END_DATE, TIMEZONE)
+    entries = fetch('entries', 'date', lo, hi)
+    treatments = fetch('treatments', 'date', history_lo, hi)
+    profiles = fetch('profile', 'date', history_lo, hi)
+    devices = fetch('devicestatus', 'date', lo, hi)
+    print('Profildefiníciók:', len(profiles), '| SGV rekordok:', len(entries))
+
+    events = build_switches(treatments)
+    times = [e[0] for e in events]
+    stats = Counter()
+    kept = []
+    for d in devices:
+        ms = numeric(d.get('date'))
+        if ms is None or not (lo <= ms < hi):
+            continue
+        stamp = datetime.fromtimestamp(ms / 1000, TZ)
+        if not (START_HOUR <= stamp.hour < END_HOUR):
+            continue
+        stats['hajnali'] += 1
+        oa = d.get('openaps') or {}
+        # Elsődlegesen enacted; ha ott nincs teljes adat, suggested.
+        candidates = [oa.get('enacted'), oa.get('suggested')]
+        payload = None
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            if all(candidate.get(k) is not None for k in ('bg', 'IOB', 'COB')) and \
+               reason_number(candidate.get('reason'), 'Dev') is not None and \
+               reason_number(candidate.get('reason'), 'BGI') is not None:
+                payload = candidate
+                break
+        if payload is None:
+            stats['hianyzo_mezo'] += 1
+            continue
+        cob = numeric(payload.get('COB'))
+        if cob is None or abs(cob) > 1e-8:
+            stats['COB_nem_nulla'] += 1
+            continue
+        profile = active_profile(ms, events, times)
+        if profile is None:
+            stats['ismeretlen_profil'] += 1
+            continue
+        if abs(profile[1] - 100) > 0.01:
+            stats['profil_szazalek_modositott'] += 1
+            continue
+        # Csak a kifejezetten naplózott százalékos profilváltást szűrjük.
+        # sensitivityRatio NEM profil-százalék, lehet dinamikus ISF is.
+        bg, iob = numeric(payload['bg']), numeric(payload['IOB'])
+        dev = reason_number(payload.get('reason'), 'Dev')
+        bgi = reason_number(payload.get('reason'), 'BGI')
+        if None in (bg, iob, dev, bgi):
+            stats['hianyzo_mezo'] += 1
+            continue
+        kept.append({'timestamp': stamp.isoformat(), 'date': stamp.date().isoformat(),
+                     'slot': stamp.hour * 60 + stamp.minute // SLOT_MINUTES * SLOT_MINUTES,
+                     'BG': bg / 18.0, 'IOB': iob, 'DEV': dev,
+                     'DEV5': dev / 6.0, 'BGI': bgi,
+                     'COB': cob, 'profile': profile[3], 'profile_pct': profile[1]})
+        stats['megtartott'] += 1
+    print('Szűrés:', dict(stats))
+    if not kept:
+        print('Nincs megfelelő adat. Ellenőrizd az időszakot és a profilváltásokat.')
+        return
+    df = pd.DataFrame(kept).sort_values('timestamp')
+    df.to_csv(OUTPUT_CSV, index=False, encoding='utf-8-sig')
+    # Először nap + 5 perces időablak, utána a napok azonos súllyal átlagolva.
+    columns = ['BG', 'IOB', 'DEV5', 'BGI']
+    daily = df.groupby(['date', 'slot'], as_index=False)[columns].mean()
+    avg = daily.groupby('slot', as_index=False)[columns].mean().sort_values('slot')
+    counts = daily.groupby('slot').size().rename('napok_szama')
+    avg = avg.join(counts, on='slot')
+    avg['ido'] = avg['slot'].map(lambda m: f'{int(m)//60:02d}:{int(m)%60:02d}')
+    avg.to_csv(OUTPUT_AVG_CSV, index=False, encoding='utf-8-sig')
+
+    fig, left = plt.subplots(figsize=(16, 7))
+    right = left.twinx()
+    x = avg['slot'] / 60
+    right.bar(x, avg['DEV5'], width=SLOT_MINUTES / 60 * .82,
+              color='#76ad93', edgecolor='#52695d', alpha=.65, label='DEV / 6', zorder=1)
+    left.plot(x, avg['BG'], color='royalblue', lw=2.8, label='BG', zorder=3)
+    left.plot(x, avg['IOB'], color='deeppink', lw=2.5, label='IOB', zorder=3)
+    right.plot(x, avg['BGI'], color='purple', lw=2.6, label='BGI', zorder=4)
+    left.set_xlim(START_HOUR - .05, END_HOUR + .05)
+    left.set_xticks(np.arange(START_HOUR, END_HOUR + .01, .5))
+    left.set_xticklabels([f'{int(h):02d}:{int(round((h%1)*60)):02d}'
+                          for h in np.arange(START_HOUR, END_HOUR + .01, .5)], rotation=45)
+    left.set_ylabel('BG (mmol/L) / IOB (E)')
+    right.set_ylabel('DEV/6 és BGI (mmol/L / 5 perc)')
+    left.set_ylim(min(-.4, float(avg['IOB'].min())-.3), max(8, float(avg['BG'].max())+.5))
+    bound = max(.1, float(avg[['DEV5', 'BGI']].abs().max().max()) * 1.15)
+    right.set_ylim(-bound, bound)
+    left.grid(alpha=.17)
+    a, al = left.get_legend_handles_labels()
+    b, bl = right.get_legend_handles_labels()
+    left.legend(a+b, al+bl, loc='upper right')
+    left.set_title(f'Tipikus hajnal | {START_DATE} - {END_DATE} | COB=0, profil 100%\n'
+                   f'{len(df)} rekord, {df.date.nunique()} nap, {len(avg)} ötperces pont')
+    fig.tight_layout()
+    fig.savefig(OUTPUT_PNG, dpi=200)
+    plt.close(fig)
+    print('Mentve:', OUTPUT_PNG, OUTPUT_CSV, OUTPUT_AVG_CSV)
+
+
+if __name__ == '__main__':
+    main()
