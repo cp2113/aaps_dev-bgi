@@ -254,7 +254,7 @@ def main():
     print('Lekérdezés:', START_DATE, '-', END_DATE, TIMEZONE)
     entries = fetch('entries', 'created_at', lo, hi)
     treatments = fetch('treatments', 'created_at', history_lo, hi)
-    profiles = fetch('profile', 'created_at', history_lo, hi)
+    profiles = []
     devices = fetch('devicestatus', 'created_at', lo, hi)
     from collections import Counter as _Counter
     daily = _Counter(datetime.fromtimestamp(float(d['date'])/1000, TZ).strftime('%Y-%m-%d') for d in devices if numeric(d.get('date')) is not None)
