@@ -19,8 +19,8 @@ import requests
 # ===================== BEÁLLÍTÁSOK =====================
 NS_URL = 'https://muranyimate.10be.de'  # Nightscout cím, /api/v1 nélkül
 API_TOKEN = os.getenv('NS_API_TOKEN', '')  # privát NS esetén token környezeti változó
-START_DATE = '2026.12.12'  # beleértve
-END_DATE = '2026.12.12'    # beleértve
+START_DATE = '2026.12.01'  # beleértve
+END_DATE = '2026.12.11'    # beleértve
 TIMEZONE = 'Europe/Budapest'
 START_HOUR = 0
 END_HOUR = 6             # 06:00 már nem tartozik bele
@@ -46,25 +46,48 @@ def to_ms(value):
 
 
 def fetch(endpoint, field, lo, hi):
-    """Lapozás: a Nightscout alapértelmezett rekordlimitje nem vágja le az adatokat."""
+    """Időbélyeg alapú lapozás, nem használja a Nightscout által esetleg
+    figyelmen kívül hagyott skip paramétert. Azonos milliszekundumos
+    rekordok miatt a lapvége ellenőrzött; duplikációt kiszűrjük.
+    """
     result = []
-    skip = 0
+    seen = set()
+    upper = int(hi)
     url = NS_URL.rstrip('/') + '/api/v1/' + endpoint + '.json'
-    while True:
-        params = {'find[' + field + '][$gte]': lo,
-                  'find[' + field + '][$lt]': hi,
-                  'count': PAGE_SIZE, 'skip': skip}
+    pages = 0
+    while upper > lo:
+        params = {'find[' + field + '][$gte]': int(lo),
+                  'find[' + field + '][$lt]': upper,
+                  'sort[' + field + ']': -1,
+                  'count': PAGE_SIZE}
         response = session.get(url, params=params, timeout=90)
         response.raise_for_status()
         batch = response.json()
         if not isinstance(batch, list):
-            raise ValueError(endpoint + ': a válasz nem JSON lista. Ellenőrizd a hozzáférést.')
-        result.extend(batch)
+            raise ValueError(endpoint + ': a válasz nem JSON lista.')
+        if not batch:
+            break
+        stamps = []
+        for item in batch:
+            stamp = numeric(item.get(field))
+            if stamp is None or not (lo <= stamp < upper):
+                continue
+            stamps.append(int(stamp))
+            key = str(item.get('_id') or item.get('identifier') or (stamp, repr(item)))
+            if key not in seen:
+                seen.add(key)
+                result.append(item)
+        if not stamps:
+            raise RuntimeError(endpoint + ': a szerver nem a kért dátumtartományt adta vissza.')
+        oldest = min(stamps)
+        if oldest >= upper:
+            raise RuntimeError(endpoint + ': nem halad a dátum alapú lapozás.')
+        upper = oldest
+        pages += 1
+        if pages > 2000:
+            raise RuntimeError(endpoint + ': túl sok lap, ellenőrizd a lekérdezést.')
         if len(batch) < PAGE_SIZE:
             break
-        skip += len(batch)
-        if skip > 200000:
-            raise RuntimeError('Túl sok rekord: ellenőrizd az időintervallumot.')
     print(f'{endpoint}: {len(result)} rekord')
     return result
 
