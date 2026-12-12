@@ -19,8 +19,8 @@ import requests
 # ===================== BEÁLLÍTÁSOK =====================
 NS_URL = 'https://muranyimate.10be.de'  # Nightscout cím, /api/v1 nélkül
 API_TOKEN = os.getenv('NS_API_TOKEN', '')  # privát NS esetén token környezeti változó
-START_DATE = '2026.12.12'  # beleértve
-END_DATE = '2026.12.12'    # beleértve
+START_DATE = '2026.12.01'  # beleértve
+END_DATE = '2026.12.11'    # beleértve
 TIMEZONE = 'Europe/Budapest'
 START_HOUR = 0
 END_HOUR = 6             # 06:00 már nem tartozik bele
@@ -194,14 +194,25 @@ def main():
         # sensitivityRatio NEM profil-százalék, lehet dinamikus ISF is.
         bg, iob = numeric(payload['bg']), numeric(payload['IOB'])
         dev = reason_number(payload.get('reason'), 'Dev')
-        bgi = reason_number(payload.get('reason'), 'BGI')
+        bgi_reason = reason_number(payload.get('reason'), 'BGI')
+        iob_detail = oa.get('iob') or {}
+        activity = numeric(iob_detail.get('activity'))
+        variable_sens = numeric(payload.get('variable_sens'))
+        # activity: inzulinegység/perc; ISF: mg/dL/E; 5 perc -> mmol/L
+        bgi_calculated = (-activity * variable_sens * 5 / 18.0
+                          if activity is not None and variable_sens is not None else None)
+        # Csak ellenőrzött számításhoz szükséges mezőkkel számolunk;
+        # hiány esetén a reason kerekített értékére állunk vissza.
+        bgi = bgi_calculated if bgi_calculated is not None else bgi_reason
         if None in (bg, iob, dev, bgi):
             stats['hianyzo_mezo'] += 1
             continue
         kept.append({'timestamp': stamp.isoformat(), 'date': stamp.date().isoformat(),
                      'slot': stamp.hour * 60 + stamp.minute // SLOT_MINUTES * SLOT_MINUTES,
                      'BG': bg / 18.0, 'IOB': iob, 'DEV': dev,
-                     'DEV5': dev / 6.0, 'BGI': bgi,
+                     'DEV5': dev / 6.0, 'BGI': bgi, 'negative_bgi': -bgi,
+                     'BGI_reason': bgi_reason, 'BGI_calculated': bgi_calculated,
+                     'activity': activity, 'variable_sens': variable_sens,
                      'COB': cob, 'profile': profile[3], 'profile_pct': profile[1]})
         stats['megtartott'] += 1
     print('Szűrés:', dict(stats))
@@ -211,7 +222,7 @@ def main():
     df = pd.DataFrame(kept).sort_values('timestamp')
     df.to_csv(OUTPUT_CSV, index=False, encoding='utf-8-sig')
     # Először nap + 5 perces időablak, utána a napok azonos súllyal átlagolva.
-    columns = ['BG', 'IOB', 'DEV5', 'BGI']
+    columns = ['BG', 'IOB', 'DEV5', 'BGI', 'negative_bgi', 'BGI_reason', 'BGI_calculated']
     daily = df.groupby(['date', 'slot'], as_index=False)[columns].mean()
     avg = daily.groupby('slot', as_index=False)[columns].mean().sort_values('slot')
     counts = daily.groupby('slot').size().rename('napok_szama')
@@ -226,15 +237,15 @@ def main():
               color='#76ad93', edgecolor='#52695d', alpha=.65, label='DEV / 6', zorder=1)
     left.plot(x, avg['BG'], color='royalblue', lw=2.8, label='BG', zorder=3)
     left.plot(x, avg['IOB'], color='deeppink', lw=2.5, label='IOB', zorder=3)
-    right.plot(x, avg['BGI'], color='purple', lw=2.6, label='BGI', zorder=4)
+    right.plot(x, avg['negative_bgi'], color='purple', lw=2.6, label='-BGI', zorder=4)
     left.set_xlim(START_HOUR - .05, END_HOUR + .05)
     left.set_xticks(np.arange(START_HOUR, END_HOUR + .01, .5))
     left.set_xticklabels([f'{int(h):02d}:{int(round((h%1)*60)):02d}'
                           for h in np.arange(START_HOUR, END_HOUR + .01, .5)], rotation=45)
     left.set_ylabel('BG (mmol/L) / IOB (E)')
-    right.set_ylabel('DEV/6 és BGI (mmol/L / 5 perc)')
+    right.set_ylabel('DEV/6 és -BGI (mmol/L / 5 perc)')
     left.set_ylim(min(-.4, float(avg['IOB'].min())-.3), max(8, float(avg['BG'].max())+.5))
-    bound = max(.1, float(avg[['DEV5', 'BGI']].abs().max().max()) * 1.15)
+    bound = max(.1, float(avg[['DEV5', 'negative_bgi']].abs().max().max()) * 1.15)
     right.set_ylim(-bound, bound)
     left.grid(alpha=.17)
     a, al = left.get_legend_handles_labels()
