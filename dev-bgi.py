@@ -19,11 +19,11 @@ import requests
 # ===================== BEÁLLÍTÁSOK =====================
 NS_URL = 'https://muranyimate.10be.de'  # Nightscout cím, /api/v1 nélkül
 API_TOKEN = os.getenv('NS_API_TOKEN', '')  # privát NS esetén token környezeti változó
-START_DATE = '2026.12.02'  # beleértve
-END_DATE = '2026.12.12'    # beleértve
+START_DATE = '2026.12.01'  # beleértve
+END_DATE = '2026.12.11'    # beleértve
 TIMEZONE = 'Europe/Budapest'
 START_HOUR = 0
-END_HOUR = 23             # 06:00 már nem tartozik bele
+END_HOUR = 6             # 06:00 már nem tartozik bele
 SLOT_MINUTES = 5
 PAGE_SIZE = 500
 OUTPUT_PNG = 'tipikus_hajnal_DEV6_BGI.png'
@@ -46,20 +46,24 @@ def to_ms(value):
 
 
 def fetch(endpoint, field, lo, hi):
-    """Időbélyeg alapú lapozás, nem használja a Nightscout által esetleg
-    figyelmen kívül hagyott skip paramétert. Azonos milliszekundumos
-    rekordok miatt a lapvége ellenőrzött; duplikációt kiszűrjük.
+    """Nightscout ISO created_at alapú lekérdezés, időbélyeges lapozással.
+    A válaszban a date mező alapján is ellenőrizzük az időintervallumot.
     """
-    result = []
-    seen = set()
-    upper = int(hi)
+    from datetime import timezone
+    def iso(ms):
+        return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
     url = NS_URL.rstrip('/') + '/api/v1/' + endpoint + '.json'
+    result, seen = [], set()
+    upper = int(hi)
     pages = 0
     while upper > lo:
-        params = {'find[' + field + '][$gte]': int(lo),
-                  'find[' + field + '][$lt]': upper,
-                  'sort[' + field + ']': -1,
-                  'count': PAGE_SIZE}
+        params = {
+            'find[created_at][$gte]': iso(lo),
+            'find[created_at][$lt]': iso(upper),
+            'sort[created_at]': -1,
+            'count': PAGE_SIZE
+        }
         response = session.get(url, params=params, timeout=90)
         response.raise_for_status()
         batch = response.json()
@@ -69,23 +73,33 @@ def fetch(endpoint, field, lo, hi):
             break
         stamps = []
         for item in batch:
-            stamp = numeric(item.get(field))
-            if stamp is None or not (lo <= stamp < upper):
+            created = item.get('created_at')
+            if not created:
                 continue
-            stamps.append(int(stamp))
-            key = str(item.get('_id') or item.get('identifier') or (stamp, repr(item)))
+            try:
+                created_ms = int(datetime.fromisoformat(str(created).replace('Z', '+00:00')).timestamp() * 1000)
+            except (ValueError, TypeError):
+                continue
+            if not (lo <= created_ms < upper):
+                continue
+            stamps.append(created_ms)
+            # Elsősorban a mérés idejét vesszük figyelembe, ha van.
+            measured = numeric(item.get('date'))
+            if measured is not None and not (lo <= measured < hi):
+                continue
+            key = str(item.get('_id') or item.get('identifier') or (created, repr(item)))
             if key not in seen:
                 seen.add(key)
                 result.append(item)
         if not stamps:
-            raise RuntimeError(endpoint + ': a szerver nem a kért dátumtartományt adta vissza.')
+            raise RuntimeError(endpoint + ': a created_at szűrés nem halad.')
         oldest = min(stamps)
         if oldest >= upper:
-            raise RuntimeError(endpoint + ': nem halad a dátum alapú lapozás.')
+            raise RuntimeError(endpoint + ': lapozási hiba.')
         upper = oldest
         pages += 1
         if pages > 2000:
-            raise RuntimeError(endpoint + ': túl sok lap, ellenőrizd a lekérdezést.')
+            raise RuntimeError(endpoint + ': túl sok lekérdezési oldal.')
         if len(batch) < PAGE_SIZE:
             break
     print(f'{endpoint}: {len(result)} rekord')
@@ -146,34 +160,13 @@ def main():
     # A korábbi profilváltások szükségesek a tartomány eleji profil állapotához.
     history_lo = to_ms(start - timedelta(days=90))
     print('Lekérdezés:', START_DATE, '-', END_DATE, TIMEZONE)
-    entries = fetch('entries', 'date', lo, hi)
-    treatments = fetch('treatments', 'date', history_lo, hi)
-    profiles = fetch('profile', 'date', history_lo, hi)
-        devices = fetch('devicestatus', 'date', lo, hi)
-
-    # Letöltött rekordok száma naponként
-    daily_counts = Counter()
-
-    for d in devices:
-        timestamp = d.get("date")
-
-        if timestamp is None:
-            continue
-
-        day = datetime.fromtimestamp(
-            timestamp / 1000,
-            TZ
-        ).strftime("%Y-%m-%d")
-
-        daily_counts[day] += 1
-
-    print("\nLETÖLTÖTT DEVICESTATUS REKORDOK NAPONKÉNT:")
-
-    for day in sorted(daily_counts):
-        print(day, daily_counts[day])
-
-    print()
-
+    entries = fetch('entries', 'created_at', lo, hi)
+    treatments = fetch('treatments', 'created_at', history_lo, hi)
+    profiles = fetch('profile', 'created_at', history_lo, hi)
+    devices = fetch('devicestatus', 'created_at', lo, hi)
+    from collections import Counter as _Counter
+    daily = _Counter(datetime.fromtimestamp(float(d['date'])/1000, TZ).strftime('%Y-%m-%d') for d in devices if numeric(d.get('date')) is not None)
+    print('Letöltött devicestatus naponta:', dict(sorted(daily.items())))
     print('Profildefiníciók:', len(profiles), '| SGV rekordok:', len(entries))
 
     events = build_switches(treatments)
