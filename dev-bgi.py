@@ -20,7 +20,7 @@ import requests
 # ===================== BEÁLLÍTÁSOK =====================
 NS_URL = 'https://muranyimate.10be.de'
 API_TOKEN = os.getenv('NS_API_TOKEN', '')
-START_DATE = '2026.12.03'
+START_DATE = '2026.12.13'
 END_DATE = '2026.12.13'
 TIMEZONE = 'Europe/Budapest'
 START_HOUR = 0
