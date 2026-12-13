@@ -5,14 +5,22 @@ plugins {
 }
 
 val generatedPythonDir = layout.buildDirectory.get().asFile.resolve("generated/dev_bgi_py")
+val sourceScript = rootProject.layout.projectDirectory.file("../dev-bgi.py").asFile
 
 val syncDevBgiPython by tasks.registering(Copy::class) {
-    from(rootProject.layout.projectDirectory.file("../dev-bgi.py"))
+    doFirst {
+        require(sourceScript.exists()) {
+            "Nem található a forrás script: ${sourceScript.absolutePath}"
+        }
+    }
+    from(sourceScript)
     into(generatedPythonDir)
     rename { "dev_bgi_orig.py" }
 }
 
-tasks.matching { it.name.contains("Python") || it.name == "preBuild" }.configureEach {
+tasks.matching {
+    it.name != "syncDevBgiPython" && (it.name.contains("Python") || it.name == "preBuild")
+}.configureEach {
     dependsOn(syncDevBgiPython)
 }
 
