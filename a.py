@@ -122,7 +122,13 @@ def main():
     profiles = sorted([(ns.from_iso(p.get('startDate')), p) for p in profile_records
                        if ns.from_iso(p.get('startDate')) is not None], key=lambda x: x[0])
     profile_times = [x[0] for x in profiles]
-    switches = ns.build_switches(treatments)
+    # A teljes Profile Switch esemenyt taroljuk, nem a fo program
+    # (timestamp, percentage, duration, name) tuple-jat.
+    switches = sorted(
+        [(event_ms(e), e) for e in treatments
+         if e.get('eventType') == 'Profile Switch' and event_ms(e) is not None],
+        key=lambda x: x[0]
+    )
     switch_times = [x[0] for x in switches]
     temps = sorted([(event_ms(e), e) for e in treatments
                     if e.get('eventType') == 'Temp Basal' and event_ms(e) is not None], key=lambda x: x[0])
