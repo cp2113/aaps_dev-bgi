@@ -6,6 +6,7 @@ import traceback
 
 import matplotlib.pyplot as plt
 import dev_bgi_orig
+import diag_advisor
 
 
 def run_analysis(
@@ -47,8 +48,10 @@ def run_analysis(
     else:
         dev_bgi_orig.session.headers.pop("Authorization", None)
 
-    dev_bgi_orig.START_DATE = start_date.strip().replace("-", ".")
-    dev_bgi_orig.END_DATE = end_date.strip().replace("-", ".")
+    clean_start = start_date.strip().replace("-", ".")
+    clean_end = end_date.strip().replace("-", ".")
+    dev_bgi_orig.START_DATE = clean_start
+    dev_bgi_orig.END_DATE = clean_end
     dev_bgi_orig.START_HOUR = int(start_hour)
     dev_bgi_orig.END_HOUR = int(end_hour)
     dev_bgi_orig.EXCLUDE_TEMP_TARGET = bool(exclude_temp_target)
@@ -58,12 +61,21 @@ def run_analysis(
     try:
         with contextlib.redirect_stdout(buf):
             dev_bgi_orig.main()
+        advice_text = diag_advisor.build_advice(
+            output_dir=output_dir,
+            start_date=clean_start,
+            end_date=clean_end,
+            start_hour=int(start_hour),
+            end_hour=int(end_hour),
+            target_mmol=float(getattr(dev_bgi_orig, "TARGET_MMOL", 5.5)),
+        )
         main_png = os.path.join(output_dir, dev_bgi_orig.OUTPUT_PNG)
         iob_png = os.path.join(output_dir, dev_bgi_orig.OUTPUT_IOB_PNG)
         return json.dumps(
             {
                 "ok": True,
                 "log": buf.getvalue(),
+                "advice": advice_text,
                 "main_png": main_png if os.path.exists(main_png) else "",
                 "iob_png": iob_png if os.path.exists(iob_png) else "",
             },
@@ -74,6 +86,7 @@ def run_analysis(
             {
                 "ok": False,
                 "log": buf.getvalue() + "\nHIBA:\n" + traceback.format_exc(),
+                "advice": "Hiba miatt nem készült elemzés — ellenőrizd a Konzol fület.",
                 "main_png": "",
                 "iob_png": "",
             },
