@@ -191,9 +191,32 @@ def main():
                            'basal_Eh': basal, 'actual_Eh': rate})
             t = pulse_end
 
+    # Egy reprezentativ rekord minden helyi 5 perces idosavban.
+    # A legkesobbi, ervenyes IOB-ot tartalmazo rekordot valasztjuk.
+    by_slot = {}
+    raw_valid = 0
+    for d in devices:
+        t = number(d.get('date'))
+        if t is None or not lo <= t < hi:
+            continue
+        local = datetime.fromtimestamp(t / 1000, TZ)
+        if not START_HOUR <= local.hour < END_HOUR:
+            continue
+        iob_data = (d.get('openaps') or {}).get('iob') or {}
+        if number(iob_data.get('iob')) is None or number(iob_data.get('basaliob')) is None:
+            continue
+        raw_valid += 1
+        slot = (local.date().isoformat(), local.hour * 60 + local.minute // STEP_MINUTES * STEP_MINUTES)
+        if slot not in by_slot or t > number(by_slot[slot].get('date')):
+            by_slot[slot] = d
+    selected_devices = sorted(by_slot.values(), key=lambda d: number(d.get('date')))
+    print('Ervenyes IOB rekordok:', raw_valid,
+          '| egyedi 5 perces idosavok:', len(selected_devices),
+          '| osszevont tobbletrekordok:', raw_valid - len(selected_devices))
+
     rows = []
     contributions = []
-    for d in devices:
+    for d in selected_devices:
         t = number(d.get('date'))
         if t is None or not lo <= t < hi:
             continue
@@ -238,6 +261,18 @@ def main():
           '| profil nelkuli lepesek:', missing)
     print('History - Loop becsult kulonbseg (E):')
     print(df['history_minus_loop_E'].describe().to_string())
+    # Celozott 05:25-os ellenorzes: egyetlen idopont TBR-hozzajarulasai.
+    if contributions:
+        contrib_df = pd.DataFrame(contributions)
+        stamps = pd.to_datetime(contrib_df['timestamp'])
+        focus = contrib_df[(stamps.dt.hour == 5) & (stamps.dt.minute == 25)]
+        if not focus.empty:
+            print('\n05:25 TBR-hozzajarulasok (egyetlen reprezentativ rekord):')
+            print(focus.groupby('tbr_start')['history_iob_contribution_E']
+                  .sum().sort_values(ascending=False).head(10).to_string())
+            print('05:25 osszes hozzajarulas (E):',
+                  round(float(focus['history_iob_contribution_E'].sum()), 5))
+
     fig, ax = plt.subplots(figsize=(13, 6))
     x = pd.to_datetime(df['timestamp'])
     ax.plot(x, df['loop_iob_E'], label='Loop IOB (NS)')
