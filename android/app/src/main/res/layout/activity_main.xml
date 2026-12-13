@@ -155,14 +155,17 @@
             android:layout_weight="1"
             android:text="Elemzés futtatása" />
 
-        <Button
-            android:id="@+id/btnShare"
-            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+        <TextView
+            android:id="@+id/tvBranding"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:enabled="false"
-            android:text="Megosztás" />
+            android:layout_marginStart="10dp"
+            android:gravity="end"
+            android:maxWidth="150dp"
+            android:text="AAPS data analyzator by MZs"
+            android:textColor="#555555"
+            android:textSize="11sp"
+            android:textStyle="bold|italic" />
     </LinearLayout>
 
     <ProgressBar
