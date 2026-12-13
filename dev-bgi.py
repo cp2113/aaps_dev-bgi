@@ -20,11 +20,11 @@ import requests
 # ===================== BEÁLLÍTÁSOK =====================
 NS_URL = 'https://muranyimate.10be.de'
 API_TOKEN = os.getenv('NS_API_TOKEN', '')
-START_DATE = '2026.12.01'
+START_DATE = '2026.12.13'
 END_DATE = '2026.12.13'
 TIMEZONE = 'Europe/Budapest'
 START_HOUR = 0
-END_HOUR = 24
+END_HOUR = 9
 SLOT_MINUTES = 5
 GAP_BREAK_MINUTES = 15
 PAGE_SIZE = 500
@@ -394,6 +394,8 @@ def main():
                          color=color, lw=2, label=name)
     forecast_right.plot(fx, pd.to_numeric(forecast_plot['insulinReq'], errors='coerce'),
                         color='crimson', lw=2, label='insulinReq')
+    forecast_ax.axhline(4.0, color='crimson', ls='--', lw=1.1, alpha=.65, label='4,0 mmol/L')
+    forecast_ax.axhline(5.5, color='royalblue', ls='--', lw=1.1, alpha=.55, label='5,5 mmol/L')
     forecast_ax.set_ylabel('Elorejelzett BG (mmol/L)')
     forecast_right.set_ylabel('insulinReq (E)')
     forecast_ax.grid(alpha=.17)
@@ -442,9 +444,18 @@ def main():
             if not subset.empty:
                 count_ax.bar(subset['slot'] / 60, subset['napok_szama'],
                              width=SLOT_MINUTES / 60 * .82, color=color, alpha=.75, label=text)
-        count_ax.axhline(min_days, color='crimson', lw=1, ls='--', alpha=.75)
+        # A felso, szuretlen gorbe napjainak szama ugyanazon a panelen.
+        # A kivalasztott adatok darabszamat napokra, nem rekordokra szamoljuk.
+        if not forecast_avg.empty:
+            count_ax.plot(forecast_avg['slot'] / 60.0,
+                          forecast_avg['napok_szama'],
+                          color='darkorange', lw=2.0, marker=None,
+                          label='felső grafikon: összes nap', zorder=5)
+        count_ax.axhline(min_days, color='crimson', lw=1, ls='--', alpha=.75,
+                         label=f'alsó küszöb: {min_days} nap')
         count_ax.set_ylabel('Napok (db)')
-        count_ax.set_ylim(0, max(total_days + .8, 2))
+        count_ax.set_ylim(0, max(total_days,
+                                float(forecast_avg['napok_szama'].max()) if not forecast_avg.empty else 0) + .8)
         count_ax.grid(alpha=.17)
         count_ax.legend(loc='upper right', fontsize=8, ncol=2)
         axis_for_x = count_ax
