@@ -1,7 +1,6 @@
 package hu.aaps.devbgi
 
 import android.app.DatePickerDialog
-import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.webkit.WebView
@@ -13,7 +12,6 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.FileProvider
 import com.chaquo.python.Python
 import com.google.android.material.button.MaterialButtonToggleGroup
 import org.json.JSONObject
@@ -39,7 +37,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etNsUrl: EditText
     private lateinit var etApiToken: EditText
     private lateinit var btnRun: Button
-    private lateinit var btnShare: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var tvStatus: TextView
     private lateinit var webView: WebView
@@ -61,7 +58,6 @@ class MainActivity : AppCompatActivity() {
         etNsUrl = findViewById(R.id.etNsUrl)
         etApiToken = findViewById(R.id.etApiToken)
         btnRun = findViewById(R.id.btnRun)
-        btnShare = findViewById(R.id.btnShare)
         progressBar = findViewById(R.id.progressBar)
         tvStatus = findViewById(R.id.tvStatus)
         webView = findViewById(R.id.webView)
@@ -105,7 +101,6 @@ class MainActivity : AppCompatActivity() {
             }
 
         btnRun.setOnClickListener { startAnalysis() }
-        btnShare.setOnClickListener { shareCurrentPng() }
     }
 
     private fun pickDate(target: EditText) {
@@ -156,7 +151,6 @@ class MainActivity : AppCompatActivity() {
             .apply()
 
         btnRun.isEnabled = false
-        btnShare.isEnabled = false
         progressBar.visibility = View.VISIBLE
         tvStatus.text = "Adatok letöltése és elemzés folyamatban..."
 
@@ -206,7 +200,6 @@ class MainActivity : AppCompatActivity() {
                     mainPngPath.isEmpty() -> "Lefutott, de nincs elegendő adat (lásd Elemzés/Konzol)."
                     else -> "Kész: $startDate – $endDate ($startHour:00–$endHour:00)"
                 }
-                btnShare.isEnabled = mainPngPath.isNotEmpty() || iobPngPath.isNotEmpty()
                 renderActiveTab()
             }
         }
@@ -251,19 +244,6 @@ class MainActivity : AppCompatActivity() {
             </html>
         """.trimIndent()
         webView.loadDataWithBaseURL("file://${file.parent}/", html, "text/html", "utf-8", null)
-    }
-
-    private fun shareCurrentPng() {
-        val path = if (activeTabId == R.id.btnTabIob && iobPngPath.isNotEmpty()) iobPngPath else mainPngPath
-        val file = File(path)
-        if (path.isEmpty() || !file.exists()) return
-        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/png"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(intent, "Grafikon megosztása"))
     }
 
     override fun onDestroy() {
