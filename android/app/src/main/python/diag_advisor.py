@@ -1,4 +1,3 @@
-import math
 import os
 import numpy as np
 import pandas as pd
@@ -22,7 +21,6 @@ def _bool_mask(series):
 
 
 def _robust_fit(x, y):
-    """Kiugrásokra kevésbé érzékeny Theil-Sen illesztés (SciPy nélkül)."""
     n = len(x)
     if n < 8 or float(np.std(x)) < 0.03:
         return None
@@ -38,18 +36,104 @@ def _robust_fit(x, y):
         if len(all_slopes) >= 10:
             slope = float(np.median(all_slopes))
             intercept = float(np.median(y - slope * x))
-            return slope, intercept, "robusztus"
+            return slope, intercept
     slope, intercept = np.polyfit(x, y, 1)
-    return float(slope), float(intercept), "lineáris"
+    return float(slope), float(intercept)
 
 
-def _clamp_step(raw_pct, cap=20):
-    if abs(raw_pct) < 5.0:
+def _clamp_step(raw_pct, cap=15):
+    if abs(raw_pct) < 4.0:
         return 0
     step = max(-cap, min(cap, int(round(raw_pct / 5.0) * 5)))
     if step == 0:
         step = 5 if raw_pct > 0 else -5
     return step
+
+
+def _analyze_latest_upper(f_raw, df, target_mmol):
+    lines = ["[FELSŐ GÖRBE — AKTUÁLIS ÁLLAPOT]"]
+    if f_raw.empty or "timestamp" not in f_raw.columns:
+        lines.append("• Nincs aktuális előrejelzési adat.")
+        return lines
+
+    f = f_raw.copy()
+    f["_dt"] = pd.to_datetime(f["timestamp"], errors="coerce", utc=True)
+    f = f.dropna(subset=["_dt"]).sort_values("_dt")
+    if f.empty:
+        lines.append("• Nincs értelmezhető időbélyeg az előrejelzésekben.")
+        return lines
+
+    last = f.iloc[-1]
+    hhmm = str(last["timestamp"])[11:16]
+    ev = pd.to_numeric(last.get("eventualBG"), errors="coerce")
+    guard = pd.to_numeric(last.get("minGuardBG"), errors="coerce")
+    pred = pd.to_numeric(last.get("minPredBG"), errors="coerce")
+    req = pd.to_numeric(last.get("insulinReq"), errors="coerce")
+    tbg = pd.to_numeric(last.get("targetBG"), errors="coerce")
+    if not np.isfinite(tbg):
+        tbg = float(target_mmol)
+
+    def fmt(val, dec=1):
+        return f"{val:.{dec}f}" if val is not None and np.isfinite(val) else "—"
+
+    lines.append(
+        f"• Időpont: {hhmm} | eventualBG: {fmt(ev)} | minGuardBG: {fmt(guard)} | "
+        f"minPredBG: {fmt(pred)} | cél: {fmt(tbg)} | insulinReq: {fmt(req, 2)} E"
+    )
+
+    # Utolsó szűrt pontból IOB/BG/DEV ha ugyanabból a ~10 percből van
+    if not df.empty and "timestamp" in df.columns:
+        d = df.copy()
+        d["_dt"] = pd.to_datetime(d["timestamp"], errors="coerce", utc=True)
+        d = d.dropna(subset=["_dt"]).sort_values("_dt")
+        if not d.empty:
+            d_last = d.iloc[-1]
+            diff_min = abs((last["_dt"] - d_last["_dt"]).total_seconds()) / 60.0
+            if diff_min <= 10.0:
+                bg_v = pd.to_numeric(d_last.get("BG"), errors="coerce")
+                iob_v = pd.to_numeric(d_last.get("IOB"), errors="coerce")
+                dev_v = pd.to_numeric(d_last.get("DEV_plot"), errors="coerce")
+                lines.append(
+                    f"• Pillanatnyi állapot (COB=0): BG {fmt(bg_v)} | IOB {fmt(iob_v, 2)} E | DEV {fmt(dev_v, 3)}"
+                )
+
+    if not np.isfinite(ev):
+        lines.append("• Az eventualBG hiányzik az utolsó rekordból.")
+        return lines
+
+    req_val = float(req) if np.isfinite(req) else 0.0
+    guard_ok = not np.isfinite(guard) or guard >= 4.5
+    pred_ok = not np.isfinite(pred) or pred >= (tbg - 0.2)
+
+    if ev <= tbg + 0.5 and (not np.isfinite(guard) or guard >= 4.3):
+        lines.append("• Helyzet: Az eventualBG a célérték közelében van, nincs akadályozott korrekció.")
+        return lines
+
+    if np.isfinite(guard) and guard < 4.3 and ev <= tbg + 0.5:
+        lines.append(f"• Akadály: minGuardBG alacsony ({guard:.1f}), ezért a loop hipovédelem miatt visszavesz.")
+        lines.append("• Javaslat: Hagyd dolgozni a védelmet, vagy alacsony cukor esetén pici gyors CH.")
+        return lines
+
+    # Magasan van az eventualBG (ev > tbg + 0.5)
+    if req_val <= 0.05:
+        if tbg > target_mmol + 0.8:
+            lines.append(f"• Akadályozó változó: targetBG ({tbg:.1f} mmol/L) — aktív magas Temp Target tartja vissza az insulinReq-et.")
+            lines.append("• Kizökkentés: Ha nem sport/hipóvédelem miatt kell, töröld vagy vedd lejjebb a Temp Targetet.")
+        elif not guard_ok:
+            lines.append(f"• Akadályozó változó: minGuardBG ({guard:.1f} < 4,5) — az elején mélypontot lát az AAPS, ezért tiltja az inzulint.")
+            lines.append("• Kizökkentés: Ne adj vakon bólust; ha tartósan stagnál magasan, az alsó BAZ-csökkentéssel simítható a völgy.")
+        elif not pred_ok:
+            lines.append(f"• Akadályozó változó: minPredBG ({pred:.1f} < cél {tbg:.1f}) — a predikció később még cél alá csúszik, ezért kivár.")
+            lines.append("• Kizökkentés: Várj 15–20 percet; ha továbbra is beragad, egy rövid +10–15%-os Profil Switch segíthet.")
+        else:
+            lines.append("• Akadályozó változó: maxIOB limit, friss csökkenő delta (minDelta) vagy negatív DEV foghatja meg az insulinReq-et.")
+            lines.append("• Kizökkentés: Ellenőrizd az aktív IOB / maxIOB korlátot; ha 30+ perce áll, óvatos kézi korrekció vagy +10% profil.")
+    else:
+        lines.append(f"• Az insulinReq NEM áll ({req_val:.2f} E-t kér), mégis magasan van az eventualBG ({ev:.1f}).")
+        lines.append("• Lehetséges fék: maxBasal / maxSMB limit, túl magas ISF, aktív COB vagy lassú kanül-felszívódás.")
+        lines.append("• Kizökkentés: Nézd meg, leadja-e a kért adagot; ha >1–2 órája stagnál, kanülellenőrzés vagy átmeneti +10–15% profil.")
+
+    return lines
 
 
 def build_advice(
@@ -63,14 +147,15 @@ def build_advice(
     df = _safe_csv(os.path.join(output_dir, "szurt_hajnali_adatok.csv"))
     avg_all = _safe_csv(os.path.join(output_dir, "otperces_atlagok.csv"))
     iob_diag = _safe_csv(os.path.join(output_dir, "iob_komponensek.csv"))
-    f_avg = _safe_csv(os.path.join(output_dir, "aaps_elorejelzesek_otperces.csv"))
+    f_raw = _safe_csv(os.path.join(output_dir, "aaps_elorejelzesek_nyers.csv"))
 
-    lines = []
-    lines.append(f"DIAGNÓZIS | {start_date} – {end_date} ({start_hour:02d}:00–{end_hour:02d}:00)")
-    lines.append("=" * 44)
+    lines = [f"ELEMZÉS | {start_date} – {end_date} ({start_hour:02d}:00–{end_hour:02d}:00)", ""]
+    lines.extend(_analyze_latest_upper(f_raw, df, target_mmol))
+    lines.append("")
+    lines.append("[ALSÓ GÖRBE — KONZERVATÍV BAZ / ISF BECSLÉS]")
 
     if df.empty or avg_all.empty:
-        lines.append("Nincs elég COB=0 és 100%-os profil melletti adat az elemzéshez.")
+        lines.append("• Nincs elég szűrt (COB=0, 100%) adat a becsléshez.")
         return "\n".join(lines)
 
     avg = avg_all[_bool_mask(avg_all["megtartva_szurovel"])].copy() if "megtartva_szurovel" in avg_all.columns else avg_all.copy()
@@ -78,83 +163,8 @@ def build_advice(
         avg = avg_all.copy()
 
     total_days = int(df["date"].nunique()) if "date" in df.columns else 1
-    expected_slots = max(1, (int(end_hour) - int(start_hour)) * 12)
-    kept_slots = len(avg)
-    cob0_coverage = min(100.0, kept_slots / expected_slots * 100.0)
-
-    # 1. MINTA ÉS MEGBÍZHATÓSÁG
-    lines.append("\n1. ADATMINŐSÉG ÉS MEGBÍZHATÓSÁG")
-    lines.append(f"• Napok száma: {total_days} | Felhasznált 5p pontok: {kept_slots}/{expected_slots} ({cob0_coverage:.0f}%)")
-    if total_days == 1:
-        lines.append("• FIGYELEM: Csak 1 nap adata látszik! Egyetlen nap kilengései félrevihetnek – végleges profilváltás előtt futtasd le 5–7 napra.")
-    elif total_days < 5:
-        lines.append("• Mérsékelt mintaszám (2–4 nap): jó támpont, de 5–7+ napos medián ad biztosabb képet.")
-    else:
-        lines.append(f"• Megbízható többnapos minta ({total_days} nap mediánja).")
-
-    med_sr = None
-    if not iob_diag.empty and "sensitivityRatio" in iob_diag.columns:
-        sr_sub = iob_diag[_bool_mask(iob_diag["megtartva_szurovel"])]["sensitivityRatio"].dropna() if "megtartva_szurovel" in iob_diag.columns else iob_diag["sensitivityRatio"].dropna()
-        if not sr_sub.empty:
-            med_sr = float(sr_sub.median())
-            if med_sr >= 1.15:
-                lines.append(f"• sensitivityRatio magas ({med_sr:.2f}): a loop belső referenciája +{(med_sr - 1) * 100:.0f}%-kal több bázishoz mér, ezért a negatív basaliob egy része ebből fakadhat.")
-            elif med_sr <= 0.85:
-                lines.append(f"• sensitivityRatio alacsony ({med_sr:.2f}): a loop −{(1 - med_sr) * 100:.0f}%-kal óvatosabb bázishoz mér.")
-            else:
-                lines.append(f"• sensitivityRatio közel normál ({med_sr:.2f}).")
-
-    # 2. FELSŐ GÖRBE ELEMZÉSE
-    lines.append("\n2. FELSŐ GÖRBE (MIÉRT TÉRT EL A CÉLTÓL?)")
-    if f_avg.empty:
-        lines.append("• Nincs előrejelzési adat ebben az időablakban.")
-    else:
-        ev = pd.to_numeric(f_avg["eventualBG"], errors="coerce")
-        guard = pd.to_numeric(f_avg["minGuardBG"], errors="coerce")
-        req = pd.to_numeric(f_avg["insulinReq"], errors="coerce")
-        tbg = pd.to_numeric(f_avg["targetBG"], errors="coerce").fillna(target_mmol)
-
-        med_ev = float(ev.median()) if ev.notna().any() else float("nan")
-        med_guard = float(guard.median()) if guard.notna().any() else float("nan")
-        med_tbg = float(tbg.median())
-        lines.append(f"• Medián eventualBG: {med_ev:.1f} mmol/L | minGuardBG: {med_guard:.1f} | aktív cél: {med_tbg:.1f} mmol/L")
-
-        valid_f = ev.notna() & tbg.notna()
-        n_f = int(valid_f.sum())
-        reasons_found = []
-
-        if n_f > 0:
-            high_ev = (ev > tbg + 1.0) & valid_f
-            high_ev_frac = float(high_ev.sum() / n_f)
-            low_guard_frac = float(((guard < 4.3) & guard.notna()).sum() / max(1, int(guard.notna().sum())))
-            tt_high_frac = float((tbg > target_mmol + 0.8).sum() / len(tbg))
-            guard_brake = float((high_ev & (guard < 4.5) & (req.fillna(0.0) <= 0.05)).sum() / n_f)
-            under_dosed = float((high_ev & (guard >= 4.8) & (req.fillna(0.0) > 0.10)).sum() / n_f)
-            osc_high = float((ev > 10.0).sum() / n_f)
-
-            if tt_high_frac >= 0.25:
-                reasons_found.append(f"• Magas Temp Target: az ablak {tt_high_frac * 100:.0f}%-ában emelt cél ({med_tbg:.1f} mmol/L) futott, így a loop szándékosan magasabban tartotta.")
-            if guard_brake >= 0.15:
-                reasons_found.append(f"• minGuardBG hipofék ({guard_brake * 100:.0f}%): az eventualBG cél felett járt, de a görbe eleji mélypont (<4,5 mmol/L) miatt a loop visszatartotta az inzulint (insulinReq ≈ 0).")
-            if osc_high >= 0.15 and low_guard_frac >= 0.15:
-                reasons_found.append("• Fűrészfog-hullámzás: a mély völgyek (<4,3) bázismegvonása negatív IOB-t halmoz fel, ami 10+ mmol/L-re löki az eventualBG-t, majd a korrekció visszalendíti.")
-            if under_dosed >= 0.20:
-                reasons_found.append(f"• Kevés/lassú inzulinhatás ({under_dosed * 100:.0f}%): biztonságos minGuardBG mellett folyamatos az insulinReq (>0,1 E), mégsem csökken eléggé — túl magas ISF, maxIOB/maxTBR korlát vagy elhúzódó felszívódás állhat mögötte.")
-            if low_guard_frac >= 0.20 and high_ev_frac < 0.15:
-                reasons_found.append(f"• Hipó-közeli nyomás ({low_guard_frac * 100:.0f}%): a minGuardBG gyakran 4,3 mmol/L alá süllyed, túl erős BAZ vagy korábbi bólus miatt.")
-
-            excluded_ratio = max(0.0, (len(f_avg) - len(avg)) / max(1, len(f_avg)))
-            if excluded_ratio >= 0.30:
-                lines.append(f"• Megjegyzés: az ablak {excluded_ratio * 100:.0f}%-ában COB > 0 vagy ≠100% profil futott (étkezés/IC hatása erősen benne van a felső görbében).")
-
-        if reasons_found:
-            lines.extend(reasons_found)
-        else:
-            lines.append("• Az előrejelzések összességében célközeli, kiegyensúlyozott pályán futnak.")
-
-    # 3. ALSÓ GÖRBE: BAZ ÉS ISF JAVASLATOK
-    lines.append("\n3. ALSÓ GÖRBE: BAZ ÉS ISF JAVASLAT (COB=0, 100%)")
     sub = avg[["DEV_plot", "negative_bgi"]].dropna()
+
     med_isf_mmol = None
     if "variable_sens" in avg.columns and avg["variable_sens"].notna().any():
         med_isf_mmol = float(avg["variable_sens"].median()) / MGDL_TO_MMOLL
@@ -162,83 +172,74 @@ def build_advice(
     mean_baz = float(avg["BAZ"].mean()) if "BAZ" in avg.columns and avg["BAZ"].notna().any() else None
     mean_tbr = float(avg["TBR"].mean()) if "TBR" in avg.columns and avg["TBR"].notna().any() else None
 
-    if len(sub) < 8:
-        lines.append("• Túl kevés megtartott pont (<8) a BAZ/ISF becsléshez.")
+    if len(sub) < 6:
+        lines.append(f"• Túl kevés szűrt pont ({len(sub)} db) a megbízható becsléshez.")
+        return "\n".join(lines)
+
+    x = sub["negative_bgi"].to_numpy(dtype=float)
+    y = sub["DEV_plot"].to_numpy(dtype=float)
+    fit = _robust_fit(x, y)
+
+    if fit is not None:
+        slope, intercept = fit
+        hourly_dev = intercept * 12.0
     else:
-        x = sub["negative_bgi"].to_numpy(dtype=float)
-        y = sub["DEV_plot"].to_numpy(dtype=float)
-        fit = _robust_fit(x, y)
+        slope = None
+        hourly_dev = float(np.median(y)) * 12.0
 
-        # BAZ becslés
-        if fit is not None:
-            slope, intercept, mode_name = fit
-            hourly_dev = intercept * 12.0
-            lines.append(f"• Regresszió ({mode_name}, {len(sub)} pont): BGI=0 eltolódás {intercept:+.3f} mmol/L/5p ({hourly_dev:+.2f}/óra) | ISF-meredekség {slope:+.2f}")
-        else:
-            slope = None
-            med_dev = float(np.median(y))
-            med_nbgi = float(np.median(x))
-            hourly_dev = med_dev * 12.0
-            lines.append(f"• Kis -BGI szórás ({float(np.std(x)):.3f}): medián DEV {med_dev:+.3f} mmol/L/5p ({hourly_dev:+.2f}/óra), medián -BGI {med_nbgi:+.3f}")
-
-        if med_isf_mmol and med_isf_mmol > 0.1 and mean_baz and mean_baz > 0.01:
-            est_dbaz = hourly_dev / med_isf_mmol
-            raw_baz_pct = (est_dbaz / mean_baz) * 100.0
-            safe_baz_step = _clamp_step(raw_baz_pct, cap=20)
-            note_1day = " (csak 1 nap!)" if total_days == 1 else ""
-            if safe_baz_step == 0:
-                lines.append(f"• BAZ javaslat{note_1day}: 0% — gyakorlatilag rendben (becsült eltérés: {est_dbaz:+.2f} U/h, {raw_baz_pct:+.0f}%).")
-            else:
-                lines.append(f"• BAZ javaslat{note_1day}: {safe_baz_step:+d}% biztonságos lépés (nyers DEV-becslés: {est_dbaz:+.2f} U/h, azaz {raw_baz_pct:+.0f}%).")
-        else:
-            lines.append("• BAZ %: nem számítható (hiányzó profil BAZ vagy VSENS adat).")
-
-        if mean_baz is not None and mean_tbr is not None and mean_baz > 0.01:
+    # BAZ javaslat (konzervatív, max ±15%)
+    if med_isf_mmol and med_isf_mmol > 0.1 and mean_baz and mean_baz > 0.01:
+        est_dbaz = hourly_dev / med_isf_mmol
+        raw_baz_pct = (est_dbaz / mean_baz) * 100.0
+        baz_step = _clamp_step(raw_baz_pct, cap=15)
+        tbr_info = ""
+        if mean_tbr is not None:
             tbr_pct = (mean_tbr - mean_baz) / mean_baz * 100.0
-            lines.append(f"• Tényleges TBR vs. Profil BAZ: {mean_tbr:.2f} vs. {mean_baz:.2f} U/h ({tbr_pct:+.0f}%).")
+            tbr_info = f" | TBR/BAZ: {mean_tbr:.2f}/{mean_baz:.2f} ({tbr_pct:+.0f}%)"
+        lines.append(
+            f"• BAZ javaslat ({total_days} nap, {len(sub)}p): {baz_step:+d}% "
+            f"(nyers DEV: {est_dbaz:+.2f} U/h, {raw_baz_pct:+.0f}%{tbr_info})"
+        )
+    else:
+        lines.append(f"• BAZ javaslat: nem számítható (hiányzó BAZ/VSENS; medián DEV: {float(np.median(y)):+.3f})")
 
-        # ISF becslés
-        bgi_span = float(np.percentile(x, 90) - np.percentile(x, 10))
-        bgi_max = float(np.max(x))
-        if fit is not None and bgi_span >= 0.08 and bgi_max >= 0.06:
-            raw_isf_pct = -slope * 100.0
-            if abs(raw_isf_pct) > 60:
-                lines.append(f"• ISF jelzés: extrém meredekség ({raw_isf_pct:+.0f}%) — valószínűleg hirtelen hipó-visszapattanás vagy jelöletlen CH torzítja.")
-            else:
-                safe_isf_step = _clamp_step(raw_isf_pct, cap=20)
-                if safe_isf_step == 0:
-                    lines.append(f"• ISF javaslat: 0% — rendben (becslés: {raw_isf_pct:+.0f}%).")
-                else:
-                    lines.append(f"• ISF javaslat: {safe_isf_step:+d}% (nyers becslés: {raw_isf_pct:+.0f}%). DynISF-nél ez a Dynamic ISF Adjustment Factor % ellentétes irányú módosításának felel meg.")
+    # ISF javaslat (konzervatív, max ±15%)
+    bgi_span = float(np.percentile(x, 90) - np.percentile(x, 10))
+    bgi_max = float(np.max(x))
+    if fit is not None and bgi_span >= 0.06 and bgi_max >= 0.04:
+        raw_isf_pct = -slope * 100.0
+        if abs(raw_isf_pct) > 65:
+            lines.append(f"• ISF javaslat: torzított meredekség ({raw_isf_pct:+.0f}%, hirtelen CH/visszapattanás miatt nem javasolt).")
         else:
-            lines.append("• ISF javaslat: ebből az ablakból nem választható szét stabilan (nincs elég erős bólus/SMB -BGI csúcs).")
+            isf_step = _clamp_step(raw_isf_pct, cap=15)
+            lines.append(
+                f"• ISF javaslat: {isf_step:+d}% (nyers: {raw_isf_pct:+.0f}% — DynISF-nél ellentétes irányú Adj. Factor %)"
+            )
+    else:
+        lines.append("• ISF javaslat: ebből az ablakból nem becsülhető (nincs elég erős bólus/SMB -BGI csúcs).")
 
-    # 4. 3 ÓRÁS IDŐBLOKKOK
-    if "slot" in avg.columns and med_isf_mmol and med_isf_mmol > 0.1:
-        lines.append("\n4. IDŐSÁVOK SZERINTI BONTÁS (3 ÓRÁS BLOKKOK)")
-        block_count = 0
+    if not iob_diag.empty and "sensitivityRatio" in iob_diag.columns:
+        sr = iob_diag["sensitivityRatio"].dropna()
+        if not sr.empty:
+            med_sr = float(sr.median())
+            if abs(med_sr - 1.0) >= 0.15:
+                lines.append(f"• Megj.: sensitivityRatio = {med_sr:.2f} (belső bázis-referencia {(med_sr - 1) * 100:+.0f}%-on).")
+
+    # Kompakt 3 órás bontás
+    if "slot" in avg.columns and med_isf_mmol and med_isf_mmol > 0.1 and mean_baz:
+        blk_lines = []
         for h0 in range(int(start_hour), int(end_hour), 3):
             h1 = min(int(end_hour), h0 + 3)
             blk = avg[(avg["slot"] >= h0 * 60) & (avg["slot"] < h1 * 60)]
             if len(blk) < 6:
                 continue
-            block_count += 1
             b_dev = float(blk["DEV_plot"].median())
-            b_nbgi = float(blk["negative_bgi"].median())
-            b_bg0 = float(blk["BG"].iloc[0])
-            b_bg1 = float(blk["BG"].iloc[-1])
-            b_baz = float(blk["BAZ"].mean()) if "BAZ" in blk.columns and blk["BAZ"].notna().any() else None
-            b_tbr = float(blk["TBR"].mean()) if "TBR" in blk.columns and blk["TBR"].notna().any() else None
-
-            if b_baz and b_baz > 0.01:
+            b_baz = float(blk["BAZ"].mean()) if "BAZ" in blk.columns and blk["BAZ"].notna().any() else mean_baz
+            if b_baz > 0.01:
                 b_pct = (b_dev * 12.0 / med_isf_mmol) / b_baz * 100.0
-                b_step = _clamp_step(b_pct, cap=20)
-                tbr_txt = f" | TBR/BAZ {b_tbr:.2f}/{b_baz:.2f}" if b_tbr is not None else ""
-                note = " (keveredhet ISF-fel)" if abs(b_nbgi) >= 0.10 else ""
-                lines.append(f"• {h0:02d}:00–{h1:02d}:00 ({len(blk)}p): BG {b_bg0:.1f}→{b_bg1:.1f} | DEV {b_dev:+.3f}{tbr_txt} → BAZ {b_step:+d}%{note}")
-            else:
-                lines.append(f"• {h0:02d}:00–{h1:02d}:00 ({len(blk)}p): BG {b_bg0:.1f}→{b_bg1:.1f} | DEV {b_dev:+.3f}")
-        if block_count == 0:
-            lines.append("• Egyik 3 órás blokkban sincs legalább 6 szűrt pont.")
+                b_step = _clamp_step(b_pct, cap=15)
+                blk_lines.append(f"{h0:02d}–{h1:02d}: BAZ {b_step:+d}% (DEV {b_dev:+.3f})")
+        if blk_lines:
+            lines.append("• Sávok: " + " | ".join(blk_lines))
 
     return "\n".join(lines)
