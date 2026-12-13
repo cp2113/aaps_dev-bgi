@@ -1,172 +1,220 @@
-"""AAPS loop vs History bázisreferencia diagnosztika. Nem teljes IOB-rekonstrukció.
-Telepítés: pip install requests pandas matplotlib
-Futtatás: python iob_bazis_ellenorzes.py
+"""AAPS History IOB kutatasi rekonstrukcio (nem doziskalkulator).
+A dev-bgi.py mellett futtasd: python a.py
+Fuggesek: requests, pandas, matplotlib, numpy.
 """
-import json, os, math
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+import importlib.util
+import json
+import math
 from bisect import bisect_right
-import requests
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
 import pandas as pd
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-NS_URL = 'https://muranyimate.10be.de'
-API_TOKEN = os.getenv('NS_API_TOKEN', '')
+# ------------------- BEALLITASOK -------------------
 START_DATE = '2026.12.10'
 END_DATE = '2026.12.10'
-TIMEZONE = 'Europe/Budapest'
-START_HOUR, END_HOUR = 0, 24
-COUNT = 400
-LOOKBACK_DAYS = 2
-LOCAL_JSON = False  # True: a mappában levő treatments.json, devicestatus.json használata
-TZ = ZoneInfo(TIMEZONE)
-S = requests.Session()
-if API_TOKEN: S.headers['Authorization'] = 'Bearer ' + API_TOKEN
+START_HOUR = 0
+END_HOUR = 9
+DIA_FALLBACK_HOURS = 9.0
+PEAK_MINUTES = 55.0
+LOOKBACK_HOURS = 12  # 9 ora DIA-nal elegendo, korabbi profilhoz is kellhet
+PULSE_MINUTES = 5
+# ---------------------------------------------------
+
+base = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location('nightscout_main', base / 'dev-bgi.py')
+ns = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ns)
+TZ = ns.TZ
 
 
-def ms(dt): return int(dt.timestamp()*1000)
-def utciso(t): return datetime.fromtimestamp(t/1000,timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
-def iso_ms(v):
-    try: return ms(datetime.fromisoformat(str(v).replace('Z','+00:00')))
-    except (ValueError,TypeError): return None
+def num(v):
+    return ns.numeric(v)
 
-def fetch_day(endpoint, begin, end):
-    url=NS_URL.rstrip('/')+'/api/v1/'+endpoint+'.json'
-    out=[]; seen=set(); upper=ms(end); lower=ms(begin)
-    while upper>lower:
-        r=S.get(url,params={'find[created_at][$gte]':utciso(lower),
-                            'find[created_at][$lt]':utciso(upper),
-                            'sort[created_at]':-1,'count':COUNT},timeout=90)
-        r.raise_for_status(); batch=r.json()
-        if not isinstance(batch,list): raise ValueError('Nem JSON lista: '+endpoint)
-        if not batch: break
-        stamps=[]
-        for obj in batch:
-            t=iso_ms(obj.get('created_at'))
-            if t is None or not lower<=t<upper: continue
-            stamps.append(t)
-            ident=str(obj.get('_id') or obj.get('identifier') or (t,repr(obj)))
-            if ident not in seen: seen.add(ident);out.append(obj)
-        if not stamps: raise RuntimeError('Nem halad a lekérdezés: '+endpoint)
-        upper=min(stamps)
-        # Nincs len(batch) szerinti korai leállás.
-    return out
-
-def fetch(endpoint,begin,end):
-    result=[]; day=begin.replace(hour=0,minute=0,second=0,microsecond=0)
-    while day<end:
-        a=max(day,begin); b=min(day+timedelta(days=1),end)
-        part=fetch_day(endpoint,a,b)
-        print(endpoint,day.date(),len(part))
-        result.extend(part);day+=timedelta(days=1)
-    return result
-
-def n(v):
-    try: return float(str(v).replace(',','.'))
-    except (TypeError,ValueError): return None
 
 def event_ms(e):
-    v=n(e.get('date')) or n(e.get('mills'))
-    return int(v) if v is not None else iso_ms(e.get('created_at'))
+    for k in ('date', 'mills'):
+        v = num(e.get(k))
+        if v is not None:
+            return int(v)
+    return ns.from_iso(e.get('created_at'))
 
-def basal_from_profile_json(s,at):
-    try: p=json.loads(s) if isinstance(s,str) else s
-    except (ValueError,TypeError): return None
-    if not isinstance(p,dict): return None
-    schedule=p.get('basal') or []
-    if not schedule: return None
-    local=datetime.fromtimestamp(at/1000,TZ)
-    sec=local.hour*3600+local.minute*60+local.second
-    choices=[]
-    for row in schedule:
-        start=n(row.get('timeAsSeconds'))
-        if start is None:
+
+def iob_fraction(age_min, dia_h, peak_min):
+    """ICfg.iobCalcForTreatment bilinear exponential IOB (1 E beadott)."""
+    td = max(300.0, dia_h * 60.0)
+    tp = min(max(1.0, peak_min), td / 2 - 1.0)
+    if age_min < 0 or age_min >= td:
+        return 0.0
+    tau = tp * (1.0 - tp / td) / (1.0 - 2.0 * tp / td)
+    a = 2.0 * tau / td
+    s = 1.0 / (1.0 - a + (1.0 + a) * math.exp(-td / tau))
+    t = age_min
+    value = 1.0 - s * (1.0 - a) * ((t*t / (tau*td*(1.0-a)) - t/tau - 1.0) * math.exp(-t/tau) + 1.0)
+    return max(0.0, min(1.0, value))
+
+
+def basal_at(schedule, timestamp):
+    if not isinstance(schedule, list) or not schedule:
+        return None
+    local = datetime.fromtimestamp(timestamp / 1000, TZ)
+    second = local.hour*3600 + local.minute*60 + local.second
+    pairs = []
+    for item in schedule:
+        t = num(item.get('timeAsSeconds'))
+        if t is None:
             try:
-                hh,mm=map(int,row['time'].split(':')[:2]);start=hh*3600+mm*60
-            except (KeyError,ValueError): continue
-        value=n(row.get('value'))
-        if value is not None: choices.append((start,value))
-    if not choices:return None
-    choices.sort()
-    eligible=[v for t,v in choices if t<=sec]
-    return eligible[-1] if eligible else choices[-1][1]
+                hh, mm = map(int, item['time'].split(':')[:2])
+                t = hh*3600 + mm*60
+            except (KeyError, ValueError, TypeError):
+                continue
+        rate = num(item.get('value'))
+        if rate is not None:
+            pairs.append((t, rate))
+    if not pairs:
+        return None
+    pairs.sort()
+    valid = [r for t, r in pairs if t <= second]
+    return valid[-1] if valid else pairs[-1][1]
+
+
+def profile_data(switch, timestamp, profiles, profile_times):
+    """A profilvaltas profileJson elso, majd a profil store nevenek megfelelo rekord.
+    DIA-t a store-bol vesszuk, ha elerheto; profilbol kulon nem becsulunk PEAK-et.
+    """
+    obj = switch.get('profileJson')
+    if isinstance(obj, str):
+        try: obj = json.loads(obj)
+        except ValueError: obj = None
+    if not isinstance(obj, dict) or not obj.get('basal'):
+        i = bisect_right(profile_times, timestamp) - 1
+        if i >= 0:
+            rec = profiles[i][1]
+            store = rec.get('store') or {}
+            name = switch.get('originalProfileName') or switch.get('profile') or rec.get('defaultProfile')
+            obj = store.get(name)
+            if obj is None:
+                obj = store.get(rec.get('defaultProfile'))
+    return obj if isinstance(obj, dict) else None
+
 
 def main():
-    start=datetime.strptime(START_DATE,'%Y.%m.%d').replace(tzinfo=TZ)
-    end=datetime.strptime(END_DATE,'%Y.%m.%d').replace(tzinfo=TZ)+timedelta(days=1)
-    history=start-timedelta(days=LOOKBACK_DAYS)
-    if LOCAL_JSON:
-        treatments=json.load(open('treatments.json',encoding='utf-8'))
-        devices=json.load(open('devicestatus.json',encoding='utf-8'))
-    else:
-        treatments=fetch('treatments',history,end)
-        devices=fetch('devicestatus',start,end)
-    switches=sorted([(event_ms(e),e) for e in treatments if e.get('eventType')=='Profile Switch' and event_ms(e) is not None],key=lambda x:x[0])
-    sw_times=[x[0] for x in switches]
-    # A temp basal megszakítások/átfedések esetén az utolsó érvényes eseményt használjuk.
-    temps=sorted([(event_ms(e),e) for e in treatments if e.get('eventType')=='Temp Basal' and event_ms(e) is not None],key=lambda x:x[0])
-    tb_times=[x[0] for x in temps]
-    rows=[]
-    for d in devices:
-        t=n(d.get('date'))
-        if t is None or not ms(start)<=t<ms(end):continue
-        stamp=datetime.fromtimestamp(t/1000,TZ)
-        if not START_HOUR<=stamp.hour<END_HOUR:continue
-        oa=d.get('openaps') or {}; iob=oa.get('iob') or {}
-        payload=oa.get('suggested') or oa.get('enacted') or {}
-        loop=n(iob.get('iob')); basal_iob=n(iob.get('basaliob'))
-        ratio=n(payload.get('sensitivityRatio'))
-        si=bisect_right(sw_times,t)-1
-        if si<0:continue
-        sw=switches[si][1]
-        # A profileJson tartalmazhat már skálázott profilt; ezt a CSV-ben külön jelöljük.
-        basal=basal_from_profile_json(sw.get('profileJson'),t)
-        if basal is None:continue
-        ti=bisect_right(tb_times,t)-1
-        temp=None
-        if ti>=0:
-            tt,e=temps[ti]; dur=n(e.get('duration'))
-            if dur is not None and dur>0 and t<tt+dur*60000:temp=e
-        if temp is None or ratio is None:continue
-        absolute=n(temp.get('absolute'))
-        rate=n(temp.get('rate'))
-        if absolute is not None:
-            actual=absolute;kind='absolute'
-        elif rate is not None and (temp.get('type')=='PERCENT' or temp.get('isAbsolute') is False):
-            actual=basal*rate/100;kind='percent'
-        elif rate is not None:
-            actual=rate;kind='rate_assumed_absolute'
-        else:continue
-        history_net=actual-basal
-        loop_net=actual-basal*ratio
-        rows.append({'timestamp':stamp.isoformat(),'loop_iob':loop,'loop_basaliob':basal_iob,
-                     'sensitivityRatio':ratio,'profile_basal_Eh':basal,'temp_basal_Eh':actual,
-                     'history_net_Eh':history_net,'loop_net_Eh':loop_net,
-                     'net_difference_Eh':history_net-loop_net,
-                     'theoretical_difference_Eh':basal*(ratio-1),
-                     'profile_name':sw.get('profile'),'profile_pct':sw.get('percentage'),
-                     'temp_kind':kind})
-    if not rows:
-        print('Nincs összevethető rekord. Ellenőrizd a dátumot és a profileJson / Temp Basal mezőket.')
-        return
-    df=pd.DataFrame(rows).sort_values('timestamp')
-    df.to_csv('iob_bazis_diagnosztika.csv',index=False,encoding='utf-8-sig')
-    print('\nÖsszevethető rekordok:',len(df))
-    print('Nettó bázisráta különbség (E/óra):',df.net_difference_Eh.describe().to_string())
-    print('Ellenőrzés max abs eltérés:',(df.net_difference_Eh-df.theoretical_difference_Eh).abs().max())
-    print('FIGYELEM: ez E/óra eltérés, NEM IOB E-ben. Az IOB-hoz az inzulinhatás-görbe és teljes TBR előzmény kell.')
-    x=pd.to_datetime(df.timestamp)
-    fig,axs=plt.subplots(2,1,figsize=(12,8),sharex=True)
-    axs[0].plot(x,df.history_net_Eh,label='History referencia, nettó TBR (E/óra)')
-    axs[0].plot(x,df.loop_net_Eh,label='Loop referencia, nettó TBR (E/óra)')
-    axs[0].legend();axs[0].grid(alpha=.2)
-    axs[1].plot(x,df.net_difference_Eh,label='Referencia-különbség (E/óra)')
-    axs[1].plot(x,df.sensitivityRatio,label='sensitivityRatio (dimenzió nélküli)',alpha=.6)
-    axs[1].legend();axs[1].grid(alpha=.2)
-    fig.suptitle('IOB eltérés: bázisreferencia diagnosztika (nem teljes IOB rekonstrukció)')
-    fig.tight_layout();fig.savefig('iob_bazis_diagnosztika.png',dpi=180);plt.close(fig)
-    print('Mentve: iob_bazis_diagnosztika.csv, iob_bazis_diagnosztika.png')
+    start = ns.parse_day(START_DATE)
+    end = ns.parse_day(END_DATE) + timedelta(days=1)
+    lo, hi = ns.to_ms(start), ns.to_ms(end)
+    history_start = start - timedelta(hours=LOOKBACK_HOURS)
+    print('Adatok lekerese, a fo dev-bgi.py valtozatlan.')
+    treatments = ns.fetch('treatments', ns.to_ms(history_start - timedelta(days=2)), hi)
+    devices = ns.fetch('devicestatus', lo, hi)
+    # A profile vegpont datum szerinti lapozasa a korabbi tapasztalat szerint nem megbizhato.
+    # Itt kulon, kis listakent kerjuk le a profilt, majd a profileJson az elso forras.
+    response = ns.session.get(ns.NS_URL.rstrip('/') + '/api/v1/profile.json',
+                              params={'count': 1000}, timeout=90)
+    response.raise_for_status()
+    profile_records = response.json()
+    if not isinstance(profile_records, list):
+        raise ValueError('Profile endpoint nem listat adott vissza')
+    profiles = sorted([(ns.from_iso(p.get('startDate')), p) for p in profile_records
+                       if ns.from_iso(p.get('startDate')) is not None], key=lambda x: x[0])
+    profile_times = [x[0] for x in profiles]
+    switches = ns.build_switches(treatments)
+    switch_times = [x[0] for x in switches]
+    temps = sorted([(event_ms(e), e) for e in treatments
+                    if e.get('eventType') == 'Temp Basal' and event_ms(e) is not None], key=lambda x: x[0])
+    temp_times = [x[0] for x in temps]
+    print('Profil rekordok:', len(profiles), '| TBR esemenyek:', len(temps))
 
-if __name__=='__main__':main()
+    # 5 perces TBR impulzusok a korabbi 9+ orabol.
+    pulse_times = range(ns.to_ms(history_start), hi, PULSE_MINUTES*60000)
+    pulses = []
+    missing = 0
+    for t in pulse_times:
+        si = bisect_right(switch_times, t)-1
+        if si < 0:
+            missing += 1
+            continue
+        switch = switches[si][1]
+        prof = profile_data(switch, t, profiles, profile_times)
+        if prof is None:
+            missing += 1
+            continue
+        basal = basal_at(prof.get('basal'), t)
+        if basal is None:
+            missing += 1
+            continue
+        dia = num(prof.get('dia')) or DIA_FALLBACK_HOURS
+        ti = bisect_right(temp_times, t)-1
+        if ti < 0:
+            continue
+        tt, tb = temps[ti]
+        duration = num(tb.get('duration'))
+        if duration is None or duration <= 0 or t >= tt + duration*60000:
+            continue
+        absolute = num(tb.get('absolute'))
+        rate = num(tb.get('rate'))
+        if absolute is not None:
+            actual = absolute
+        elif rate is not None and (tb.get('type') == 'PERCENT' or tb.get('isAbsolute') is False):
+            actual = basal*rate/100
+        elif rate is not None:
+            actual = rate
+        else:
+            continue
+        pulses.append((t, (actual-basal)*PULSE_MINUTES/60, dia))
+
+    rows = []
+    for d in devices:
+        t = num(d.get('date'))
+        if t is None or not lo <= t < hi:
+            continue
+        local = datetime.fromtimestamp(t/1000, TZ)
+        if not START_HOUR <= local.hour < END_HOUR:
+            continue
+        oa = d.get('openaps') or {}
+        iob = oa.get('iob') or {}
+        loop_iob = num(iob.get('iob'))
+        loop_basal = num(iob.get('basaliob'))
+        if loop_iob is None or loop_basal is None:
+            continue
+        history_basal = sum(amount*iob_fraction((t-pt)/60000, dia, PEAK_MINUTES)
+                            for pt, amount, dia in pulses if 0 <= t-pt < dia*3600000)
+        # A bolus resz megegyezeset FELTETELEZZUK, nem bizonyitottuk.
+        history_estimate = loop_iob - loop_basal + history_basal
+        rows.append({'timestamp': local.isoformat(), 'loop_iob_E': loop_iob,
+                     'loop_basal_E': loop_basal, 'history_basal_est_E': history_basal,
+                     'history_total_est_E': history_estimate,
+                     'history_minus_loop_E': history_estimate-loop_iob,
+                     'bolus_residual_E': loop_iob-loop_basal})
+    if not rows:
+        print('Nincs szamithato rekord. Ellenorizd a datumot es a profilokat.')
+        return
+    df = pd.DataFrame(rows).sort_values('timestamp')
+    df.to_csv('iob_history_becsles.csv', index=False, encoding='utf-8-sig')
+    print('Szamithato rekordok:', len(df), '| TBR impulzusok:', len(pulses),
+          '| profil nelkuli 5 perces lepesek:', missing)
+    print('History - Loop becsult kulonbseg (E):')
+    print(df.history_minus_loop_E.describe().to_string())
+    fig, ax = plt.subplots(figsize=(13, 6))
+    x = pd.to_datetime(df.timestamp)
+    ax.plot(x, df.loop_iob_E, label='Loop IOB (NS)')
+    ax.plot(x, df.history_total_est_E, label='History IOB becsles (nem validalt)')
+    ax.plot(x, df.history_minus_loop_E, label='Becsult kulonbseg')
+    ax.axhline(0, color='gray', lw=.8)
+    ax.grid(alpha=.2)
+    ax.set_ylabel('IOB (E)')
+    ax.legend()
+    ax.set_title('AAPS IOB rekonstrukcios proba | DIA profilbol, PEAK 55 perc')
+    fig.tight_layout()
+    fig.savefig('iob_history_becsles.png', dpi=180)
+    plt.close(fig)
+    print('Mentve: iob_history_becsles.csv, iob_history_becsles.png')
+    print('FIGYELEM: TBR-pulzus kozelites, nem teljes AAPS History algoritmus.')
+
+
+if __name__ == '__main__':
+    main()
