@@ -676,12 +676,12 @@ def main():
 
     if total_days > 1:
         fig, (forecast_ax, left, count_ax) = plt.subplots(
-            3, 1, figsize=(16, 12.8), sharex=True,
-            gridspec_kw={'height_ratios': [4.3, 5.2, 1.0], 'hspace': .30})
+            3, 1, figsize=(16, 14.0), sharex=True,
+            gridspec_kw={'height_ratios': [4.3, 5.2, 1.0]})
     else:
         fig, (forecast_ax, left) = plt.subplots(
-            2, 1, figsize=(16, 10.5), sharex=True,
-            gridspec_kw={'height_ratios': [4.3, 5.2], 'hspace': .35})
+            2, 1, figsize=(16, 11.6), sharex=True,
+            gridspec_kw={'height_ratios': [4.3, 5.2]})
         count_ax = None
 
     # Felső panel: szűretlen előrejelzések + aktív célvonal
@@ -705,8 +705,11 @@ def main():
     forecast_ax.grid(alpha=.17)
     fl, fn = forecast_ax.get_legend_handles_labels()
     fr, frn = forecast_right.get_legend_handles_labels()
-    forecast_ax.legend(fl + fr, fn + frn, loc='upper left', ncol=4, fontsize=9)
-    forecast_ax.set_title('AAPS előrejelzések (COB- és profilszűrés nélkül)', fontsize=12)
+    n_rows_f = max(1, math.ceil(len(fl + fr) / 4))
+    forecast_ax.legend(fl + fr, fn + frn, bbox_to_anchor=(0.0, 1.02),
+                       loc='lower left', ncol=4, frameon=True, fontsize=9)
+    forecast_ax.set_title('AAPS előrejelzések (COB- és profilszűrés nélkül)',
+                          pad=10 + 18 * n_rows_f, fontsize=12)
 
     right = left.twinx()
     x = plot_df['slot'] / 60
@@ -715,11 +718,7 @@ def main():
         for idx, (a, b) in enumerate(spans):
             left.axvspan(a, b, color='lightgray', alpha=.35, zorder=0,
                          label='kizárva: profil ≠ 100%' if idx == 0 else '_nolegend_')
-        tt_slots = {
-            f['slot'] for f in forecasts
-            if f.get('targetBG') is not None and abs(f['targetBG'] - TARGET_MMOL) > 1.0
-        }
-        tt_spans = slots_to_spans(tt_slots, SLOT_MINUTES)
+        tt_spans = collect_tt_spans(devices, tt_events, tt_times, lo, hi)
         for idx, (a, b) in enumerate(tt_spans):
             left.axvspan(a, b, color='gold', alpha=.20, zorder=0,
                          label=('kizárva: Temp Target' if EXCLUDE_TEMP_TARGET else 'Temp Target aktív')
@@ -734,8 +733,18 @@ def main():
     dev_label = (f'DEV_5p (entries, {DEV_SMOOTH_SLOTS * SLOT_MINUTES}p)' if use_entries_dev and DEV_SMOOTH_SLOTS > 1
                  else 'DEV_5p (entries)' if use_entries_dev
                  else 'DEV / 6 (reason)')
-    right.bar(x, plot_df['DEV_plot'], width=SLOT_MINUTES / 60 * .82,
-              color='#76ad93', edgecolor='#52695d', alpha=.65, label=dev_label, zorder=1)
+    dev_vals = pd.to_numeric(plot_df['DEV_plot'], errors='coerce')
+    pos_mask = dev_vals >= 0
+    neg_mask = dev_vals < 0
+    bar_w = SLOT_MINUTES / 60 * .82
+    if pos_mask.any():
+        right.bar(x[pos_mask], dev_vals[pos_mask], width=bar_w,
+                  color='#55a868', edgecolor='#387547', alpha=.65,
+                  label=f'{dev_label} (+)', zorder=1)
+    if neg_mask.any():
+        right.bar(x[neg_mask], dev_vals[neg_mask], width=bar_w,
+                  color='#d95f5f', edgecolor='#9c3b3b', alpha=.65,
+                  label=f'{dev_label} (-)', zorder=1)
     left.plot(x, plot_df['BG'], color='royalblue', lw=2.8, label='BG', zorder=3)
     left.plot(x, plot_df['IOB'], color='deeppink', lw=2.5, label='IOB', zorder=3)
     right.plot(x, plot_df['negative_bgi'], color='purple', lw=2.6, label='-BGI', zorder=4)
@@ -784,14 +793,16 @@ def main():
     axis_for_x.set_xticklabels(labels, rotation=45)
     a, al = left.get_legend_handles_labels()
     b, bl = right.get_legend_handles_labels()
-    left.legend(a + b, al + bl, loc='upper left', ncol=4, frameon=True, fontsize=8)
+    n_rows_l = max(1, math.ceil(len(a + b) / 4))
+    left.legend(a + b, al + bl, bbox_to_anchor=(0.0, 1.02),
+                loc='lower left', ncol=4, frameon=True, fontsize=8.5)
     agg_label = 'medián' if AGG_MODE == 'median' else 'átlag'
     filter_info = f', min. {min_days} nap/pont' if total_days > 1 else ''
     tt_info = ', TT kizárva' if EXCLUDE_TEMP_TARGET else ''
     left.set_title(f'Tipikus profil ({agg_label}) | {START_DATE} - {END_DATE} | COB=0, profil 100%{tt_info}{filter_info}\n'
                    f'{len(df)} rekord, {total_days} nap, {len(avg)}/{len(avg_all)} ötperces pont | DEV forrás: {dev_label}',
-                   pad=12, fontsize=11)
-    fig.subplots_adjust(top=.92, bottom=.10, hspace=.32)
+                   pad=10 + 17 * n_rows_l, fontsize=11)
+    fig.subplots_adjust(top=.90, bottom=.10, hspace=.48 if total_days == 1 else .52)
     fig.savefig(OUTPUT_PNG, dpi=200, bbox_inches='tight')
     plt.close(fig)
     print('Mentve:', OUTPUT_PNG, OUTPUT_CSV, OUTPUT_AVG_CSV,
