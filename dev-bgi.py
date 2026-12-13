@@ -716,10 +716,10 @@ def main():
             left.axvspan(a, b, color='lightgray', alpha=.35, zorder=0,
                          label='kizárva: profil ≠ 100%' if idx == 0 else '_nolegend_')
         tt_slots = {
-    f['slot'] for f in forecasts
-    if f.get('targetBG') is not None and abs(f['targetBG'] - TARGET_MMOL) > 1.0
-}
-tt_spans = slots_to_spans(tt_slots, SLOT_MINUTES)
+            f['slot'] for f in forecasts
+            if f.get('targetBG') is not None and abs(f['targetBG'] - TARGET_MMOL) > 1.0
+        }
+        tt_spans = slots_to_spans(tt_slots, SLOT_MINUTES)
         for idx, (a, b) in enumerate(tt_spans):
             left.axvspan(a, b, color='gold', alpha=.20, zorder=0,
                          label=('kizárva: Temp Target' if EXCLUDE_TEMP_TARGET else 'Temp Target aktív')
