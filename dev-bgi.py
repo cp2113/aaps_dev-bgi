@@ -39,6 +39,8 @@ OUTPUT_CSV = 'szurt_hajnali_adatok.csv'
 OUTPUT_AVG_CSV = 'otperces_atlagok.csv'
 OUTPUT_IOB_CSV = 'iob_komponensek.csv'
 OUTPUT_IOB_PNG = 'iob_komponensek.png'
+OUTPUT_FORECAST_CSV = 'aaps_elorejelzesek_nyers.csv'
+OUTPUT_FORECAST_AVG_CSV = 'aaps_elorejelzesek_otperces.csv'
 # ======================================================
 
 MGDL_TO_MMOLL = 18.0182
@@ -129,6 +131,13 @@ def fetch(endpoint, lo, hi):
 
 def reason_number(reason, name):
     match = re.search(r'\b' + re.escape(name) + r'\s*:\s*([+-]?\d+(?:[.,]\d+)?)',
+                      reason or '', re.IGNORECASE)
+    return float(match.group(1).replace(',', '.')) if match else None
+
+
+def forecast_reason_bg(reason, name):
+    """A reason gyakran 'minGuardBG 6,4' formatumu, kettospont nelkul."""
+    match = re.search(r'\b' + re.escape(name) + r'\s*:?\s*([+-]?\d+(?:[.,]\d+)?)',
                       reason or '', re.IGNORECASE)
     return float(match.group(1).replace(',', '.')) if match else None
 
@@ -231,6 +240,7 @@ def main():
     times = [e[0] for e in events]
     stats = Counter()
     kept = []
+    forecasts = []  # Teljes, COB- es profilszures NELKULI elorejelzesi adatok
     for d in devices:
         t = numeric(d.get('date'))
         if t is None or not lo <= t < hi:
@@ -240,6 +250,37 @@ def main():
             continue
         stats['vizsgalt'] += 1
         oa = d.get('openaps') or {}
+        # FUGGETLEN felső panel: az osszes elerheto elorejelzest begyujtjuk
+        # meg a COB- es profilvizsgalat ELŐTT. Suggested az elsődleges.
+        forecast_payload = None
+        for candidate in (oa.get('suggested'), oa.get('enacted')):
+            if not isinstance(candidate, dict):
+                continue
+            ev = numeric(candidate.get('eventualBG'))
+            guard = numeric(candidate.get('minGuardBG'))
+            pred = numeric(candidate.get('minPredBG'))
+            if guard is None:
+                guard = forecast_reason_bg(candidate.get('reason'), 'minGuardBG')
+                if guard is not None:
+                    guard *= MGDL_TO_MMOLL  # reason mmol/L, belsoen mg/dL
+            if pred is None:
+                pred = forecast_reason_bg(candidate.get('reason'), 'minPredBG')
+                if pred is not None:
+                    pred *= MGDL_TO_MMOLL
+            req = numeric(candidate.get('insulinReq'))
+            if any(v is not None for v in (ev, guard, pred, req)):
+                forecast_payload = (ev, guard, pred, req)
+                break
+        if forecast_payload is not None:
+            ev, guard, pred, req = forecast_payload
+            forecasts.append({
+                'timestamp': stamp.isoformat(), 'date': stamp.date().isoformat(),
+                'slot': stamp.hour * 60 + stamp.minute // SLOT_MINUTES * SLOT_MINUTES,
+                'eventualBG': ev / MGDL_TO_MMOLL if ev is not None else np.nan,
+                'minGuardBG': guard / MGDL_TO_MMOLL if guard is not None else np.nan,
+                'minPredBG': pred / MGDL_TO_MMOLL if pred is not None else np.nan,
+                'insulinReq': req if req is not None else np.nan,
+            })
         payload = None
         for candidate in (oa.get('enacted'), oa.get('suggested')):
             if not isinstance(candidate, dict):
@@ -316,12 +357,50 @@ def main():
         avg = avg_all.copy()
     plot_df = insert_gap_breaks(avg, ['BG', 'IOB', 'DEV5', 'negative_bgi'])
 
-    if total_days > 1:
-        fig, (left, count_ax) = plt.subplots(2, 1, figsize=(16, 8.2), sharex=True,
-                                           gridspec_kw={'height_ratios': [5.2, 1], 'hspace': .08})
+    forecast_cols = ['eventualBG', 'minGuardBG', 'minPredBG', 'insulinReq']
+    forecast_raw = pd.DataFrame(forecasts, columns=['timestamp', 'date', 'slot'] + forecast_cols)
+    forecast_raw.to_csv(OUTPUT_FORECAST_CSV, index=False, encoding='utf-8-sig')
+    if not forecast_raw.empty:
+        # Eloszor egy napon belul, utana napok kozott aggregalunk.
+        forecast_daily = forecast_raw.groupby(['date', 'slot'], as_index=False)[forecast_cols].agg(AGG_MODE)
+        forecast_avg = forecast_daily.groupby('slot', as_index=False)[forecast_cols].agg(AGG_MODE)
+        forecast_counts = forecast_daily.groupby('slot').size().rename('napok_szama').reset_index()
+        forecast_avg = forecast_avg.merge(forecast_counts, on='slot', how='left').sort_values('slot')
+        forecast_avg['ido'] = forecast_avg['slot'].map(lambda m: f'{int(m)//60:02d}:{int(m)%60:02d}')
     else:
-        fig, left = plt.subplots(figsize=(16, 7))
+        forecast_avg = pd.DataFrame(columns=['slot'] + forecast_cols + ['napok_szama', 'ido'])
+    forecast_avg.to_csv(OUTPUT_FORECAST_AVG_CSV, index=False, encoding='utf-8-sig')
+    forecast_plot = insert_gap_breaks(forecast_avg, forecast_cols)
+
+    if total_days > 1:
+        fig, (forecast_ax, left, count_ax) = plt.subplots(
+            3, 1, figsize=(16, 12.8), sharex=True,
+            gridspec_kw={'height_ratios': [4.3, 5.2, 1.0], 'hspace': .30})
+    else:
+        fig, (forecast_ax, left) = plt.subplots(
+            2, 1, figsize=(16, 10.5), sharex=True,
+            gridspec_kw={'height_ratios': [4.3, 5.2], 'hspace': .35})
         count_ax = None
+
+    # Felso panel: szuretlen, kulon Y tengelyekkel.
+    forecast_right = forecast_ax.twinx()
+    fx = pd.to_numeric(forecast_plot['slot'], errors='coerce') / 60.0
+    for col, color, name in (
+        ('eventualBG', 'royalblue', 'eventualBG'),
+        ('minGuardBG', 'darkorange', 'minGuardBG'),
+        ('minPredBG', 'seagreen', 'minPredBG'),
+    ):
+        forecast_ax.plot(fx, pd.to_numeric(forecast_plot[col], errors='coerce'),
+                         color=color, lw=2, label=name)
+    forecast_right.plot(fx, pd.to_numeric(forecast_plot['insulinReq'], errors='coerce'),
+                        color='crimson', lw=2, label='insulinReq')
+    forecast_ax.set_ylabel('Elorejelzett BG (mmol/L)')
+    forecast_right.set_ylabel('insulinReq (E)')
+    forecast_ax.grid(alpha=.17)
+    fl, fn = forecast_ax.get_legend_handles_labels()
+    fr, frn = forecast_right.get_legend_handles_labels()
+    forecast_ax.legend(fl + fr, fn + frn, loc='upper left', ncol=4, fontsize=9)
+    forecast_ax.set_title('AAPS elorejelzesek (COB- es profilszures nelkul)', fontsize=12)
     right = left.twinx()
     x = plot_df['slot'] / 60
     if total_days == 1:
@@ -342,6 +421,8 @@ def main():
     right.plot(x, plot_df['negative_bgi'], color='purple', lw=2.6, label='-BGI', zorder=4)
     left.axhline(0, color='gray', lw=.9, ls='--', alpha=.6, zorder=2)
     left.axhline(TARGET_MMOL, color='royalblue', lw=.9, ls='--', alpha=.35, zorder=2)
+    left.axhline(4.0, color='crimson', lw=1, ls='--', alpha=.55, zorder=2)
+    left.axhline(10.0, color='darkorange', lw=1, ls='--', alpha=.55, zorder=2)
     left.set_ylabel('BG (mmol/L) / IOB (E)')
     right.set_ylabel('DEV/6 és -BGI (mmol/L / 5 perc)')
     raw_lo = min(-.4, float(avg['IOB'].min()) - .3)
@@ -374,16 +455,16 @@ def main():
     axis_for_x.set_xticklabels(labels, rotation=45)
     a, al = left.get_legend_handles_labels()
     b, bl = right.get_legend_handles_labels()
-    left.legend(a + b, al + bl, loc='lower center', bbox_to_anchor=(.5, 1.01),
-                ncol=len(a + b), frameon=True, fontsize=9)
+    left.legend(a + b, al + bl, loc='upper left', ncol=4, frameon=True, fontsize=8)
     agg_label = 'medián' if AGG_MODE == 'median' else 'átlag'
     filter_info = f', min. {min_days} nap/pont' if total_days > 1 else ''
     left.set_title(f'Tipikus profil ({agg_label}) | {START_DATE} - {END_DATE} | COB=0, profil 100%{filter_info}\n'
-                   f'{len(df)} rekord, {total_days} nap, {len(avg)}/{len(avg_all)} ötperces pont', pad=38)
-    fig.tight_layout()
+                   f'{len(df)} rekord, {total_days} nap, {len(avg)}/{len(avg_all)} ötperces pont', pad=12, fontsize=11)
+    fig.subplots_adjust(top=.92, bottom=.10, hspace=.32)
     fig.savefig(OUTPUT_PNG, dpi=200, bbox_inches='tight')
     plt.close(fig)
-    print('Mentve:', OUTPUT_PNG, OUTPUT_CSV, OUTPUT_AVG_CSV)
+    print('Mentve:', OUTPUT_PNG, OUTPUT_CSV, OUTPUT_AVG_CSV,
+          OUTPUT_FORECAST_CSV, OUTPUT_FORECAST_AVG_CSV)
 
     # ÚJ: IOB komponensek külön CSV és grafikon, az eredeti főábrát nem érinti.
     iob_cols = ['IOB', 'IOB_loop_detail', 'IOB_basal', 'IOB_bolus_residual',
