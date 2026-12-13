@@ -43,6 +43,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var tvStatus: TextView
     private lateinit var webView: WebView
+    private lateinit var scrollAdvice: ScrollView
+    private lateinit var tvAdvice: TextView
     private lateinit var scrollLog: ScrollView
     private lateinit var tvLog: TextView
 
@@ -63,6 +65,8 @@ class MainActivity : AppCompatActivity() {
         progressBar = findViewById(R.id.progressBar)
         tvStatus = findViewById(R.id.tvStatus)
         webView = findViewById(R.id.webView)
+        scrollAdvice = findViewById(R.id.scrollAdvice)
+        tvAdvice = findViewById(R.id.tvAdvice)
         scrollLog = findViewById(R.id.scrollLog)
         tvLog = findViewById(R.id.tvLog)
 
@@ -154,7 +158,7 @@ class MainActivity : AppCompatActivity() {
         btnRun.isEnabled = false
         btnShare.isEnabled = false
         progressBar.visibility = View.VISIBLE
-        tvStatus.text = "Adatok letöltése és számítás folyamatban..."
+        tvStatus.text = "Adatok letöltése és elemzés folyamatban..."
 
         val outDir = File(filesDir, "devbgi_out").absolutePath
 
@@ -177,6 +181,7 @@ class MainActivity : AppCompatActivity() {
                 JSONObject().apply {
                     put("ok", false)
                     put("log", e.stackTraceToString())
+                    put("advice", "Hiba miatt nem készült elemzés.")
                     put("main_png", "")
                     put("iob_png", "")
                 }.toString()
@@ -190,13 +195,15 @@ class MainActivity : AppCompatActivity() {
                 val obj = JSONObject(resultJson)
                 val ok = obj.optBoolean("ok", false)
                 val logText = obj.optString("log", "")
+                val adviceText = obj.optString("advice", "")
                 mainPngPath = obj.optString("main_png", "")
                 iobPngPath = obj.optString("iob_png", "")
 
                 tvLog.text = if (logText.isNotEmpty()) logText else "(nincs konzol kimenet)"
+                tvAdvice.text = if (adviceText.isNotEmpty()) adviceText else "(nincs elemzés)"
                 tvStatus.text = when {
                     !ok -> "Hiba történt — lásd a Konzol fület."
-                    mainPngPath.isEmpty() -> "Lefutott, de nincs elegendő adat (lásd Konzol)."
+                    mainPngPath.isEmpty() -> "Lefutott, de nincs elegendő adat (lásd Elemzés/Konzol)."
                     else -> "Kész: $startDate – $endDate ($startHour:00–$endHour:00)"
                 }
                 btnShare.isEnabled = mainPngPath.isNotEmpty() || iobPngPath.isNotEmpty()
@@ -209,14 +216,21 @@ class MainActivity : AppCompatActivity() {
         when (activeTabId) {
             R.id.btnTabMain -> showPng(mainPngPath)
             R.id.btnTabIob -> showPng(iobPngPath)
+            R.id.btnTabAdvice -> {
+                webView.visibility = View.GONE
+                scrollLog.visibility = View.GONE
+                scrollAdvice.visibility = View.VISIBLE
+            }
             R.id.btnTabLog -> {
                 webView.visibility = View.GONE
+                scrollAdvice.visibility = View.GONE
                 scrollLog.visibility = View.VISIBLE
             }
         }
     }
 
     private fun showPng(path: String) {
+        scrollAdvice.visibility = View.GONE
         scrollLog.visibility = View.GONE
         webView.visibility = View.VISIBLE
         if (path.isEmpty() || !File(path).exists()) {
