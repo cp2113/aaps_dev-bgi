@@ -84,15 +84,31 @@ def _interpret_reason(reason, ev, guard, pred, tbg, req, target_mmol):
                 "• Akadály (AAPS reason): Elérte a maxIOB korlátot, ezért nem enged több inzulint.",
                 "• Kizökkentés: Ellenőrizd az IOB és a maxIOB határt; csak indokolt esetben adj kézi korrekciót.",
             )
-        if guard is not None and (guard < 4.5 or re.search(r"minguardbg.*<|threshold|too low|zero temp", rl)):
+        if (guard is not None and guard < 4.5) or re.search(
+            r"minguardbg\s+[-+]?\d+(?:[.,]\d+)?\s*<|too low|zero temp", rl
+        ):
             return (
-                f"• Akadály (valós): minGuardBG ({guard:.1f}) miatt hipovédelmi fék állítja meg az insulinReq-et.",
+                f"• Akadály (valós): minGuardBG ({_fmt(guard)}) miatt hipovédelmi fék állítja meg az insulinReq-et.",
                 "• Kizökkentés: Ne adj vakon bólust; ha tartósan hullámzik, az alsó BAZ finomítása simítja ki a völgyet.",
             )
-        if re.search(r"falling|mindelta|expecteddelta|wait|hold|shortavgdelta|longavgdelta", rl):
+
+        delta_hold = bool(
+            re.search(
+                r"min\.?\s*delta[^;]*<[^;]*exp\.?\s*delta|falling|expecteddelta|wait|hold|shortavgdelta|longavgdelta",
+                rl,
+            )
+        )
+        no_temp = bool(re.search(r"no temp required|keeping|~\s*req|adequate", rl))
+
+        if delta_hold and no_temp:
             return (
-                "• Akadály (AAPS reason): Gyorsabb esés / negatív delta miatt kivár az algoritmus.",
-                "• Kizökkentés: Várj 15–20 percet, az eső trend miatt most nem biztonságos rátölteni.",
+                "• Akadály (AAPS reason): A Min. Delta kisebb az elvártnál (Exp. Delta), ezért csak az alapbázist kéri, ami már közel azonos a futó TBR-rel (no temp required).",
+                "• Kizökkentés: Várj 15–20 percet; ha továbbra is felfelé stagnál, egy rövid +10%-os Profil Switch segíthet.",
+            )
+        if delta_hold:
+            return (
+                "• Akadály (AAPS reason): Gyorsabb esés / az elvártnál alacsonyabb delta miatt kivár az algoritmus.",
+                "• Kizökkentés: Várj 15–20 percet, most nem biztonságos rátölteni.",
             )
         if pred is not None and tbg is not None and pred < tbg - 0.2:
             return (
@@ -104,9 +120,9 @@ def _interpret_reason(reason, ev, guard, pred, tbg, req, target_mmol):
                 "• Akadály (AAPS reason): maxBasal / maxSafeBasal korlát fogja vissza.",
                 "• Kizökkentés: Ellenőrizd a pumpa/AAPS maxBasal beállítását.",
             )
-        if re.search(r"no temp required|keeping|already|temp .* ==|adequate", rl):
+        if no_temp:
             return (
-                "• Akadály (AAPS reason): A jelenlegi TBR/IOB már fedezi az igényt, ezért nem kér plusz korrekciót.",
+                "• Akadály (AAPS reason): A jelenlegi TBR/IOB már fedezi a kért ütemet (no temp required).",
                 "• Kizökkentés: Ha mégis régóta áll magasan, a futó IOB lecsengése után +10% profil segíthet.",
             )
         return (
@@ -231,21 +247,28 @@ def build_advice(
     x = sub["negative_bgi"].to_numpy(dtype=float)
     y = sub["DEV_plot"].to_numpy(dtype=float)
     std_x = float(np.std(x))
-    fit = _robust_fit(x, y)
+    bgi_span = float(np.percentile(x, 90) - np.percentile(x, 10))
+    bgi_max = float(np.max(x))
+
+    # Csak akkor választjuk szét regresszióval, ha tényleg van pozitív bólus/SMB -BGI csúcs
+    has_isf_signal = (std_x >= 0.03) and (bgi_span >= 0.06) and (bgi_max >= 0.04)
+    fit = _robust_fit(x, y) if has_isf_signal else None
 
     if fit is not None:
         slope, intercept = fit
         hourly_dev = intercept * 12.0
+        baz_method = "regresszió BGI=0-ra"
     else:
         slope = None
         hourly_dev = float(np.median(y)) * 12.0
+        baz_method = "medián DEV (nincs bóluscsúcs)"
 
     # Nyers, vágatlan BAZ számítás
     if med_isf_mmol and med_isf_mmol > 0.1 and mean_baz and mean_baz > 0.01:
         est_dbaz = hourly_dev / med_isf_mmol
         raw_baz_pct = (est_dbaz / mean_baz) * 100.0
         lines.append(
-            f"• BAZ számított eltérés ({total_days} nap, {len(sub)}p): {raw_baz_pct:+.1f}% ({est_dbaz:+.2f} U/h, VSENS: {med_isf_mmol:.2f} mmol/L/E)"
+            f"• BAZ számított eltérés ({total_days} nap, {len(sub)}p, {baz_method}): {raw_baz_pct:+.1f}% ({est_dbaz:+.2f} U/h, VSENS: {med_isf_mmol:.2f} mmol/L/E)"
         )
         if mean_tbr is not None:
             tbr_pct = (mean_tbr - mean_baz) / mean_baz * 100.0
@@ -258,19 +281,14 @@ def build_advice(
     # Nyers, vágatlan ISF számítás
     if fit is not None:
         raw_isf_pct = -slope * 100.0
-        bgi_span = float(np.percentile(x, 90) - np.percentile(x, 10))
-        bgi_max = float(np.max(x))
-        flags = []
-        if bgi_span < 0.06 or bgi_max < 0.04:
-            flags.append(f"kevés -BGI csúcs: max {bgi_max:+.2f}")
-        if abs(raw_isf_pct) > 65:
-            flags.append("szélsőséges meredekség — CH/visszapattanás torzíthatja")
-        flag_txt = f" [{'; '.join(flags)}]" if flags else ""
+        flag_txt = " [szélsőséges meredekség — CH/visszapattanás torzíthatja]" if abs(raw_isf_pct) > 65 else ""
         lines.append(
             f"• ISF számított eltérés: {raw_isf_pct:+.1f}% (meredekség: {slope:+.2f}; DynISF-nél ellentétes irányú Adj. Factor %){flag_txt}"
         )
     else:
-        lines.append(f"• ISF eltérés: nem számítható (lapos -BGI, szórás: {std_x:.3f} < 0,03)")
+        lines.append(
+            f"• ISF eltérés: nem számítható megbízhatóan (nincs bólus/SMB -BGI csúcs; max -BGI: {bgi_max:+.2f}, sáv: {bgi_span:.2f})"
+        )
 
     if not iob_diag.empty and "sensitivityRatio" in iob_diag.columns:
         sr = iob_diag["sensitivityRatio"].dropna()
