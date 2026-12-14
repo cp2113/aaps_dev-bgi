@@ -121,7 +121,7 @@ def _interpret_reason(reason, ev, guard, pred, tbg, req, target_mmol):
 
 
 def _analyze_latest_upper(latest, f_raw, target_mmol):
-    lines = ["[FELSŐ GÖRBE — UTOLSÓ MÉRT ÁLLAPOT]"]
+    lines = ["[PILLANATNYI ÁLLAPOT]"]
 
     if latest:
         hhmm = latest.get("hhmm", "—")
@@ -204,7 +204,7 @@ def build_advice(
     lines = [f"ELEMZÉS | {start_date} – {end_date} ({start_hour:02d}:00–{end_hour:02d}:00)", ""]
     lines.extend(_analyze_latest_upper(latest, f_raw, target_mmol))
     lines.append("")
-    lines.append("[ALSÓ GÖRBE — VALÓS SZÁMÍTOTT BAZ / ISF ELTÉRÉS]")
+    lines.append("["ZAJMENTES" PROFIL-ÁLLAPOT]")
 
     if df.empty or avg_all.empty:
         lines.append("• Nincs elég szűrt (COB=0, 100%) adat a becsléshez.")
