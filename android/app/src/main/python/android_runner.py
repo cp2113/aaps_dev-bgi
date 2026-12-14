@@ -1,4 +1,5 @@
 import contextlib
+from datetime import datetime, timedelta
 import io
 import json
 import os
@@ -7,6 +8,87 @@ import traceback
 import matplotlib.pyplot as plt
 import dev_bgi_orig
 import diag_advisor
+
+
+def _fetch_latest_devicestatus(start_date, end_date, start_hour, end_hour):
+    start = dev_bgi_orig.parse_day(start_date)
+    end = dev_bgi_orig.parse_day(end_date) + timedelta(days=1)
+    lo, hi = dev_bgi_orig.to_ms(start), dev_bgi_orig.to_ms(end)
+    url = dev_bgi_orig.NS_URL.rstrip("/") + "/api/v1/devicestatus.json"
+    params = {
+        "find[created_at][$gte]": dev_bgi_orig.to_iso(lo),
+        "find[created_at][$lt]": dev_bgi_orig.to_iso(hi),
+        "sort[created_at]": -1,
+        "count": 400,
+    }
+    resp = dev_bgi_orig.session.get(url, params=params, timeout=30)
+    resp.raise_for_status()
+    batch = resp.json()
+    if not isinstance(batch, list):
+        return {}
+
+    best_t = -1
+    best_info = {}
+    mgdl = dev_bgi_orig.MGDL_TO_MMOLL
+
+    for d in batch:
+        t = dev_bgi_orig.numeric(d.get("date"))
+        if t is None:
+            t = dev_bgi_orig.from_iso(d.get("created_at"))
+        if t is None or not (lo <= t < hi):
+            continue
+        stamp = datetime.fromtimestamp(t / 1000, dev_bgi_orig.TZ)
+        if not (int(start_hour) <= stamp.hour < int(end_hour)):
+            continue
+        oa = d.get("openaps") or {}
+        sug = oa.get("suggested") if isinstance(oa.get("suggested"), dict) else None
+        ena = oa.get("enacted") if isinstance(oa.get("enacted"), dict) else None
+        cand = sug or ena
+        if not cand:
+            continue
+        if t > best_t:
+            best_t = t
+            iob_det = oa.get("iob") if isinstance(oa.get("iob"), dict) else {}
+            iob_val = dev_bgi_orig.numeric(cand.get("IOB"))
+            if iob_val is None:
+                iob_val = dev_bgi_orig.numeric(iob_det.get("iob"))
+
+            src_rate = ena if (ena and dev_bgi_orig.numeric(ena.get("rate")) is not None) else cand
+            src_smb = ena if (ena and dev_bgi_orig.numeric(ena.get("units")) is not None) else cand
+
+            ev = dev_bgi_orig.numeric(cand.get("eventualBG"))
+            guard = dev_bgi_orig.numeric(cand.get("minGuardBG"))
+            pred = dev_bgi_orig.numeric(cand.get("minPredBG"))
+            if guard is None:
+                g_r = dev_bgi_orig.forecast_reason_bg(cand.get("reason"), "minGuardBG")
+                guard = g_r * mgdl if g_r is not None else None
+            if pred is None:
+                p_r = dev_bgi_orig.forecast_reason_bg(cand.get("reason"), "minPredBG")
+                pred = p_r * mgdl if p_r is not None else None
+
+            bg = dev_bgi_orig.numeric(cand.get("bg"))
+            tbg = dev_bgi_orig.numeric(cand.get("targetBG"))
+            reason = str(cand.get("reason") or "").strip()
+
+            best_info = {
+                "timestamp": stamp.isoformat(),
+                "hhmm": stamp.strftime("%H:%M"),
+                "bg": bg / mgdl if bg is not None else None,
+                "iob": iob_val,
+                "cob": dev_bgi_orig.numeric(cand.get("COB")),
+                "eventualBG": ev / mgdl if ev is not None else None,
+                "minGuardBG": guard / mgdl if guard is not None else None,
+                "minPredBG": pred / mgdl if pred is not None else None,
+                "targetBG": tbg / mgdl if tbg is not None else None,
+                "insulinReq": dev_bgi_orig.numeric(cand.get("insulinReq")),
+                "rate": dev_bgi_orig.numeric(src_rate.get("rate")),
+                "duration": dev_bgi_orig.numeric(src_rate.get("duration")),
+                "units": dev_bgi_orig.numeric(src_smb.get("units")),
+                "dev": dev_bgi_orig.reason_number(reason, "Dev"),
+                "bgi": dev_bgi_orig.reason_number(reason, "BGI"),
+                "reason": reason,
+            }
+    return best_info
 
 
 def run_analysis(
@@ -30,6 +112,7 @@ def run_analysis(
         dev_bgi_orig.OUTPUT_IOB_CSV,
         dev_bgi_orig.OUTPUT_FORECAST_CSV,
         dev_bgi_orig.OUTPUT_FORECAST_AVG_CSV,
+        "latest_status.json",
     ):
         fpath = os.path.join(output_dir, fname)
         if os.path.exists(fpath):
@@ -61,6 +144,15 @@ def run_analysis(
     try:
         with contextlib.redirect_stdout(buf):
             dev_bgi_orig.main()
+
+        try:
+            latest = _fetch_latest_devicestatus(clean_start, clean_end, start_hour, end_hour)
+            if latest:
+                with open(os.path.join(output_dir, "latest_status.json"), "w", encoding="utf-8") as f:
+                    json.dump(latest, f, ensure_ascii=False)
+        except Exception:
+            pass
+
         advice_text = diag_advisor.build_advice(
             output_dir=output_dir,
             start_date=clean_start,
