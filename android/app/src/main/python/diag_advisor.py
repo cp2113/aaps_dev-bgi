@@ -244,41 +244,68 @@ def build_advice(
         lines.append(f"• Túl kevés szűrt pont ({len(sub)} db) a becsléshez.")
         return "\n".join(lines)
 
+    bg_vals = avg["BG"].dropna() if "BG" in avg.columns else pd.Series(dtype=float)
+    bg_start = float(bg_vals.iloc[0]) if len(bg_vals) >= 2 else None
+    bg_end = float(bg_vals.iloc[-1]) if len(bg_vals) >= 2 else None
+
     x = sub["negative_bgi"].to_numpy(dtype=float)
     y = sub["DEV_plot"].to_numpy(dtype=float)
     std_x = float(np.std(x))
     bgi_span = float(np.percentile(x, 90) - np.percentile(x, 10))
     bgi_max = float(np.max(x))
 
-    # Csak akkor választjuk szét regresszióval, ha tényleg van pozitív bólus/SMB -BGI csúcs
     has_isf_signal = (std_x >= 0.03) and (bgi_span >= 0.06) and (bgi_max >= 0.04)
     fit = _robust_fit(x, y) if has_isf_signal else None
 
     if fit is not None:
         slope, intercept = fit
         hourly_dev = intercept * 12.0
+        hourly_dev_mean = hourly_dev
         baz_method = "regresszió BGI=0-ra"
     else:
         slope = None
         hourly_dev = float(np.median(y)) * 12.0
-        baz_method = "medián DEV (nincs bóluscsúcs)"
+        hourly_dev_mean = float(np.mean(y)) * 12.0
+        baz_method = "medián/átlag DEV (nincs bóluscsúcs)"
 
-    # Nyers, vágatlan BAZ számítás
+    # Nyers BAZ számítás + valóság-ellenőrzés
+    tbr_pct = None
+    if mean_baz is not None and mean_tbr is not None and mean_baz > 0.01:
+        tbr_pct = (mean_tbr - mean_baz) / mean_baz * 100.0
+
     if med_isf_mmol and med_isf_mmol > 0.1 and mean_baz and mean_baz > 0.01:
         est_dbaz = hourly_dev / med_isf_mmol
         raw_baz_pct = (est_dbaz / mean_baz) * 100.0
-        lines.append(
-            f"• BAZ számított eltérés ({total_days} nap, {len(sub)}p, {baz_method}): {raw_baz_pct:+.1f}% ({est_dbaz:+.2f} U/h, VSENS: {med_isf_mmol:.2f} mmol/L/E)"
-        )
-        if mean_tbr is not None:
-            tbr_pct = (mean_tbr - mean_baz) / mean_baz * 100.0
+        est_dbaz_mean = hourly_dev_mean / med_isf_mmol
+        raw_baz_pct_mean = (est_dbaz_mean / mean_baz) * 100.0
+
+        vsens_note = f", alacsony VSENS={med_isf_mmol:.2f} felnagyítja" if med_isf_mmol < 3.8 else f", VSENS: {med_isf_mmol:.2f}"
+        if fit is not None:
             lines.append(
-                f"• TBR vs. Profil BAZ: {mean_tbr:.2f} / {mean_baz:.2f} U/h ({tbr_pct:+.1f}%)"
+                f"• BAZ számított eltérés ({total_days} nap, {len(sub)}p, {baz_method}): {raw_baz_pct:+.1f}% ({est_dbaz:+.2f} U/h{vsens_note})"
             )
+        else:
+            lines.append(
+                f"• BAZ számított eltérés ({total_days} nap, {len(sub)}p, {baz_method}): medián {raw_baz_pct:+.1f}% ({est_dbaz:+.2f} U/h) | átlag {raw_baz_pct_mean:+.1f}% ({est_dbaz_mean:+.2f} U/h{vsens_note})"
+            )
+
+        if tbr_pct is not None:
+            bg_txt = f" | BG: {bg_start:.1f}→{bg_end:.1f}" if bg_start is not None and bg_end is not None else ""
+            lines.append(
+                f"• TBR vs. Profil BAZ: {mean_tbr:.2f} / {mean_baz:.2f} U/h ({tbr_pct:+.1f}%){bg_txt}"
+            )
+            if abs(raw_baz_pct - tbr_pct) >= 20.0:
+                lines.append(
+                    f"• Valóság-ellenőrzés: a DEV-alapú ({raw_baz_pct:+.1f}%) és a tényleges TBR/BAZ ({tbr_pct:+.1f}%) erősen eltér — oka lehet a hullámzás, az alacsony VSENS ({med_isf_mmol:.2f}) vagy az áthozott negatív IOB."
+                )
+            if raw_baz_pct <= -20.0 and tbr_pct >= -10.0 and bg_start is not None and bg_end is not None and (bg_end - bg_start) >= -0.2:
+                lines.append(
+                    f"• Figyelem: a BG közben {bg_start:.1f}→{bg_end:.1f} maradt/emelkedett majdnem normál TBR mellett ({tbr_pct:+.1f}%), ezért a TBR-eltérés reálisabb támpont a nyers DEV-nél."
+                )
     else:
         lines.append(f"• BAZ eltérés: nem számítható (hiányzó BAZ/VSENS; medián DEV: {float(np.median(y)):+.3f})")
 
-    # Nyers, vágatlan ISF számítás
+    # Nyers ISF számítás
     if fit is not None:
         raw_isf_pct = -slope * 100.0
         flag_txt = " [szélsőséges meredekség — CH/visszapattanás torzíthatja]" if abs(raw_isf_pct) > 65 else ""
@@ -307,16 +334,20 @@ def build_advice(
             blk = avg[(avg["slot"] >= h0 * 60) & (avg["slot"] < h1 * 60)]
             if len(blk) < 4:
                 continue
-            b_dev = float(blk["DEV_plot"].median())
+            b_dev_med = float(blk["DEV_plot"].median())
+            b_dev_mean = float(blk["DEV_plot"].mean())
             b_baz = float(blk["BAZ"].mean()) if "BAZ" in blk.columns and blk["BAZ"].notna().any() else mean_baz
             b_tbr = float(blk["TBR"].mean()) if "TBR" in blk.columns and blk["TBR"].notna().any() else None
+            b_bg = blk["BG"].dropna() if "BG" in blk.columns else pd.Series(dtype=float)
+            bg_s = f"BG {float(b_bg.iloc[0]):.1f}→{float(b_bg.iloc[-1]):.1f} | " if len(b_bg) >= 2 else ""
+
             if b_baz > 0.01:
                 any_blk = True
-                b_dbaz = (b_dev * 12.0) / med_isf_mmol
-                b_pct = (b_dbaz / b_baz) * 100.0
+                b_pct_med = ((b_dev_med * 12.0) / med_isf_mmol / b_baz) * 100.0
+                b_pct_mean = ((b_dev_mean * 12.0) / med_isf_mmol / b_baz) * 100.0
                 tbr_str = f" | TBR/BAZ {b_tbr:.2f}/{b_baz:.2f} ({(b_tbr - b_baz) / b_baz * 100:+.0f}%)" if b_tbr is not None else ""
                 lines.append(
-                    f"  – {h0:02d}:00–{h1:02d}:00 ({len(blk)}p): BAZ {b_pct:+.1f}% ({b_dbaz:+.2f} U/h, DEV {b_dev:+.3f}){tbr_str}"
+                    f"  – {h0:02d}:00–{h1:02d}:00 ({len(blk)}p): {bg_s}BAZ med {b_pct_med:+.0f}% / átl {b_pct_mean:+.0f}%{tbr_str}"
                 )
         if not any_blk:
             lines.append("  – Nincs legalább 4 szűrt pontot tartalmazó blokk.")
