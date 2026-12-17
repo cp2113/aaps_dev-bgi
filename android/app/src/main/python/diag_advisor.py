@@ -223,7 +223,11 @@ def build_advice(
     lines.append('["ZAJMENTES" PROFIL-ÁLLAPOT]')
 
     if df.empty or avg_all.empty:
-        lines.append("• Nincs elég szűrt (COB=0, 100%) adat a becsléshez.")
+        lines.append("• BAZ: nem meghatározható (bizonyosság: 0%)")
+        lines.append("  Indok: nincs elég COB=0 és 100%-os profil melletti adat.")
+        lines.append("• DIASF: nem meghatározható (bizonyosság: 0%)")
+        lines.append("  Indok: nincs elég szűrt adat.")
+        lines.append("• Másik időszak: válassz éjszakai (COB=0) sávot vagy több napot.")
         return "\n".join(lines)
 
     avg = avg_all[_bool_mask(avg_all["megtartva_szurovel"])].copy() if "megtartva_szurovel" in avg_all.columns else avg_all.copy()
@@ -240,17 +244,14 @@ def build_advice(
         med_isf_mmol = float(avg["variable_sens"].median()) / MGDL_TO_MMOLL
 
     mean_baz = float(avg["BAZ"].mean()) if "BAZ" in avg.columns and avg["BAZ"].notna().any() else None
-    mean_tbr = float(avg["TBR"].mean()) if "TBR" in avg.columns and avg["TBR"].notna().any() else None
 
     if len(sub) < 6:
-        lines.append(f"• Túl kevés szűrt pont ({len(sub)} db) a becsléshez.")
+        lines.append("• BAZ: nem meghatározható (bizonyosság: 0%)")
+        lines.append(f"  Indok: túl kevés szűrt pont ({len(sub)} db) ebben az időszakban.")
+        lines.append("• DIASF: nem meghatározható (bizonyosság: 0%)")
+        lines.append("  Indok: túl kevés szűrt pont.")
+        lines.append("• Másik időszak: válassz nyugodtabb (COB=0) sávot vagy több napot.")
         return "\n".join(lines)
-
-    bg_vals = avg["BG"].dropna() if "BG" in avg.columns else pd.Series(dtype=float)
-    bg_txt = f"BG: {float(bg_vals.iloc[0]):.1f}→{float(bg_vals.iloc[-1]):.1f}" if len(bg_vals) >= 2 else ""
-
-    iob_vals = avg["IOB"].dropna() if "IOB" in avg.columns else pd.Series(dtype=float)
-    iob_txt = f"induló IOB: {float(iob_vals.iloc[0]):+.2f} E" if len(iob_vals) >= 1 else ""
 
     x = sub["negative_bgi"].to_numpy(dtype=float)
     y = sub["DEV_plot"].to_numpy(dtype=float)
@@ -261,74 +262,133 @@ def build_advice(
     has_isf_signal = (std_x >= 0.03) and (bgi_span >= 0.06) and (bgi_max >= 0.04)
     fit = _robust_fit(x, y) if has_isf_signal else None
 
-    if fit is not None:
-        slope, intercept = fit
-        hourly_dev = intercept * 12.0
-    else:
-        slope = None
-        hourly_dev = float(np.mean(y)) * 12.0
+    iob_vals = avg["IOB"].dropna() if "IOB" in avg.columns else pd.Series(dtype=float)
+    start_iob = float(iob_vals.iloc[0]) if len(iob_vals) >= 1 else None
 
-    # 1. BAZ eltérés (egyetlen tiszta szám)
-    if med_isf_mmol and med_isf_mmol > 0.1 and mean_baz and mean_baz > 0.01:
-        est_dbaz = hourly_dev / med_isf_mmol
-        raw_baz_pct = (est_dbaz / mean_baz) * 100.0
-        lines.append(
-            f"• BAZ eltérés ({total_days} nap, {len(sub)}p): {raw_baz_pct:+.1f}% ({est_dbaz:+.2f} U/h)"
-        )
-        ctx = []
-        if mean_tbr is not None:
-            tbr_pct = (mean_tbr - mean_baz) / mean_baz * 100.0
-            ctx.append(f"TBR/BAZ: {mean_tbr:.2f}/{mean_baz:.2f} ({tbr_pct:+.0f}%)")
-        if bg_txt:
-            ctx.append(bg_txt)
-        if iob_txt:
-            ctx.append(iob_txt)
-        ctx.append(f"VSENS: {med_isf_mmol:.2f}")
-        lines.append(f"  ({' | '.join(ctx)})")
-    else:
-        lines.append(f"• BAZ eltérés: nem számítható (hiányzó BAZ/VSENS; átlag DEV: {float(np.mean(y)):+.3f})")
-
-    # 2. ISF eltérés (egyetlen tiszta sor)
-    if fit is not None:
-        raw_isf_pct = -slope * 100.0
-        flag_txt = " [extrém meredekség]" if abs(raw_isf_pct) > 65 else ""
-        lines.append(
-            f"• ISF eltérés: {raw_isf_pct:+.1f}% (meredekség: {slope:+.2f}; DynISF Adj. Factor % ellentétes){flag_txt}"
-        )
-    else:
-        lines.append(f"• ISF eltérés: nem számítható (nincs bólus/SMB csúcs; max -BGI: {bgi_max:+.2f})")
-
-    # 3. sensitivityRatio
+    med_sr = None
     if not iob_diag.empty and "sensitivityRatio" in iob_diag.columns:
         sr = iob_diag["sensitivityRatio"].dropna()
         if not sr.empty:
             med_sr = float(sr.median())
-            lines.append(f"• sensitivityRatio: {med_sr:.2f} ({(med_sr - 1) * 100:+.1f}%)")
 
-    # 4. 3 órás blokkok (átlag alapú, tiszta számok)
-    if "slot" in avg.columns and med_isf_mmol and med_isf_mmol > 0.1 and mean_baz:
-        lines.append("• 3 órás blokkok:")
-        any_blk = False
-        for h0 in range(int(start_hour), int(end_hour), 3):
-            h1 = min(int(end_hour), h0 + 3)
-            blk = avg[(avg["slot"] >= h0 * 60) & (avg["slot"] < h1 * 60)]
-            if len(blk) < 4:
-                continue
-            b_dev = float(blk["DEV_plot"].mean())
-            b_baz = float(blk["BAZ"].mean()) if "BAZ" in blk.columns and blk["BAZ"].notna().any() else mean_baz
-            b_tbr = float(blk["TBR"].mean()) if "TBR" in blk.columns and blk["TBR"].notna().any() else None
-            b_bg = blk["BG"].dropna() if "BG" in blk.columns else pd.Series(dtype=float)
-            bg_s = f" | BG {float(b_bg.iloc[0]):.1f}→{float(b_bg.iloc[-1]):.1f}" if len(b_bg) >= 2 else ""
+    # 1. BAZ számítás és bizonyosság
+    baz_conf = 100
+    baz_reasons = []
+    iob_distorted = False
 
-            if b_baz > 0.01:
-                any_blk = True
-                b_dbaz = (b_dev * 12.0) / med_isf_mmol
-                b_pct = (b_dbaz / b_baz) * 100.0
-                tbr_s = f" | TBR {b_tbr:.2f}/{b_baz:.2f}" if b_tbr is not None else ""
-                lines.append(
-                    f"  – {h0:02d}–{h1:02d}: BAZ {b_pct:+.0f}% ({b_dbaz:+.2f} U/h){bg_s}{tbr_s}"
-                )
-        if not any_blk:
-            lines.append("  – Nincs legalább 4 szűrt pontot tartalmazó blokk.")
+    if not (med_isf_mmol and med_isf_mmol > 0.1 and mean_baz and mean_baz > 0.01):
+        lines.append("• BAZ: nem meghatározható (bizonyosság: 0%)")
+        lines.append("  Indok: hiányzó profil BAZ vagy VSENS adat.")
+    else:
+        if fit is not None:
+            slope, intercept = fit
+            raw_baz_pct = ((intercept * 12.0 / med_isf_mmol) / mean_baz) * 100.0
+        else:
+            slope = None
+            raw_baz_pct = ((float(np.mean(y)) * 12.0 / med_isf_mmol) / mean_baz) * 100.0
+            med_baz_pct = ((float(np.median(y)) * 12.0 / med_isf_mmol) / mean_baz) * 100.0
+            if abs(raw_baz_pct - med_baz_pct) >= 15.0:
+                baz_conf -= 15
+                baz_reasons.append("erős hullámzás az ablakban")
+
+        if start_iob is not None:
+            abs_iob = abs(start_iob)
+            if abs_iob > 0.60:
+                iob_distorted = True
+                baz_conf -= 45 if abs_iob > 1.00 else 35
+                baz_reasons.append(f"az induló IOB ({start_iob:+.2f} E) torzítja az első órákat")
+            elif abs_iob > 0.30:
+                baz_conf -= 15
+                baz_reasons.append(f"az induló IOB ({start_iob:+.2f} E) enyhén torzíthatja a kezdést")
+
+        if len(sub) < 12:
+            baz_conf -= 35
+            baz_reasons.append(f"kevés pont ({len(sub)} db)")
+        elif len(sub) < 36:
+            baz_conf -= 15
+            baz_reasons.append(f"rövid ablak ({len(sub)} pont)")
+
+        if total_days == 1:
+            baz_conf -= 15
+            baz_reasons.append("1 napos adat")
+        elif total_days == 2:
+            baz_conf -= 5
+
+        if med_sr is not None and abs(med_sr - 1.0) >= 0.20:
+            baz_conf -= 10
+            baz_reasons.append(f"a loop érzékenysége eltolva ({(med_sr - 1) * 100:+.0f}%)")
+
+        baz_conf = max(10, min(98, baz_conf))
+        lines.append(f"• BAZ: {raw_baz_pct:+.0f}% (bizonyosság: {baz_conf}%)")
+        if baz_reasons:
+            lines.append(f"  Indok: {'; '.join(baz_reasons)}.")
+        else:
+            lines.append("  Indok: tiszta induló IOB és egyenletes adatsor.")
+
+    # 2. DIASF számítás és bizonyosság
+    diasf_conf = 100
+    diasf_reasons = []
+    need_correction_window = False
+
+    if fit is None:
+        need_correction_window = True
+        lines.append("• DIASF: nem meghatározható (bizonyosság: 0%)")
+        lines.append("  Indok: nincs elég erős bólus/SMB csúcs az ablakban.")
+    else:
+        slope = fit[0]
+        if slope >= 0.85:
+            lines.append("• DIASF: nem meghatározható (bizonyosság: 10%)")
+            lines.append("  Indok: szélsőséges meredekség (valószínűleg rejtett CH vagy visszapattanás torzítja).")
+        else:
+            raw_diasf_pct = (1.0 / (1.0 - slope) - 1.0) * 100.0
+            if bgi_max < 0.08:
+                diasf_conf -= 30
+                diasf_reasons.append("gyenge bólus/SMB csúcs")
+            elif bgi_max < 0.14:
+                diasf_conf -= 15
+                diasf_reasons.append("mérsékelt bólus/SMB csúcs")
+
+            if bgi_span < 0.10:
+                diasf_conf -= 15
+                diasf_reasons.append("szűk -BGI tartomány")
+
+            if total_days == 1:
+                diasf_conf -= 20
+                diasf_reasons.append("1 napos adat")
+            elif total_days == 2:
+                diasf_conf -= 10
+                diasf_reasons.append("2 napos adat")
+
+            if abs(slope) > 0.55:
+                diasf_conf -= 30
+                diasf_reasons.append("szélsőséges meredekség (CH/visszapattanás torzíthatja)")
+
+            diasf_conf = max(10, min(95, diasf_conf))
+            lines.append(f"• DIASF: {raw_diasf_pct:+.0f}% (bizonyosság: {diasf_conf}%)")
+            if diasf_reasons:
+                lines.append(f"  Indok: {'; '.join(diasf_reasons)}.")
+            else:
+                lines.append("  Indok: erős, tiszta korrekciós csúcsok alapján számolva.")
+
+    # 3. Javaslat másik időszak vizsgálatához
+    next_hints = []
+    span_h = int(end_hour) - int(start_hour)
+    if iob_distorted and span_h >= 4:
+        clean_start = min(int(end_hour) - 1, int(start_hour) + 3)
+        prev_txt = "tegnap 21:00–24:00-ra" if int(start_hour) < 3 else f"{int(start_hour) - 3:02d}:00–{int(start_hour):02d}:00-ra"
+        next_hints.append(
+            f"tiszta BAZ-hoz futtasd {clean_start:02d}:00–{int(end_hour):02d}:00-ra, a kezdő IOB okához pedig {prev_txt}"
+        )
+    elif iob_distorted:
+        next_hints.append("tolj el az ablak kezdetét 2–3 órával későbbre a tiszta IOB-hoz")
+
+    if need_correction_window or diasf_conf < 50:
+        next_hints.append("DIASF-hez nézz egy korrekciós/étkezés utáni lecsengő sávot (pl. 09:00–15:00)")
+
+    if total_days == 1 and not iob_distorted and not need_correction_window and (baz_conf < 75 or diasf_conf < 75):
+        next_hints.append("stabilabb eredményhez futtasd az elmúlt 3–5 napra is")
+
+    if next_hints:
+        lines.append(f"• Másik időszak: {'; '.join(next_hints)}.")
 
     return "\n".join(lines)
