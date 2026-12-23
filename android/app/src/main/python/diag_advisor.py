@@ -225,7 +225,7 @@ def build_advice(
     if df.empty or avg_all.empty:
         lines.append("• BAZ: nem meghatározható (bizonyosság: 0%)")
         lines.append("  Indok: nincs elég COB=0 és 100%-os profil melletti adat.")
-        lines.append("• DIASF: nem meghatározható (bizonyosság: 0%)")
+        lines.append("• Dynamic ISF Adjustment Factor %: nem meghatározható (bizonyosság: 0%)")
         lines.append("  Indok: nincs elég szűrt adat.")
         lines.append("• Másik időszak: válassz éjszakai (COB=0) sávot vagy több napot.")
         return "\n".join(lines)
@@ -248,7 +248,7 @@ def build_advice(
     if len(sub) < 6:
         lines.append("• BAZ: nem meghatározható (bizonyosság: 0%)")
         lines.append(f"  Indok: túl kevés szűrt pont ({len(sub)} db) ebben az időszakban.")
-        lines.append("• DIASF: nem meghatározható (bizonyosság: 0%)")
+        lines.append("• Dynamic ISF Adjustment Factor %: nem meghatározható (bizonyosság: 0%)")
         lines.append("  Indok: túl kevés szűrt pont.")
         lines.append("• Másik időszak: válassz nyugodtabb (COB=0) sávot vagy több napot.")
         return "\n".join(lines)
@@ -325,19 +325,19 @@ def build_advice(
         else:
             lines.append("  Indok: tiszta induló IOB és egyenletes adatsor.")
 
-    # 2. DIASF számítás és bizonyosság
+    # 2. Dynamic ISF Adjustment Factor % számítás és bizonyosság
     diasf_conf = 100
     diasf_reasons = []
     need_correction_window = False
 
     if fit is None:
         need_correction_window = True
-        lines.append("• DIASF: nem meghatározható (bizonyosság: 0%)")
+        lines.append("• Dynamic ISF Adjustment Factor %: nem meghatározható (bizonyosság: 0%)")
         lines.append("  Indok: nincs elég erős bólus/SMB csúcs az ablakban.")
     else:
         slope = fit[0]
         if slope >= 0.85:
-            lines.append("• DIASF: nem meghatározható (bizonyosság: 10%)")
+            lines.append("• Dynamic ISF Adjustment Factor %: nem meghatározható (bizonyosság: 10%)")
             lines.append("  Indok: szélsőséges meredekség (valószínűleg rejtett CH vagy visszapattanás torzítja).")
         else:
             raw_diasf_pct = (1.0 / (1.0 - slope) - 1.0) * 100.0
@@ -364,7 +364,7 @@ def build_advice(
                 diasf_reasons.append("szélsőséges meredekség (CH/visszapattanás torzíthatja)")
 
             diasf_conf = max(10, min(95, diasf_conf))
-            lines.append(f"• DIASF: {raw_diasf_pct:+.0f}% (bizonyosság: {diasf_conf}%)")
+            lines.append(f"• Dynamic ISF Adjustment Factor %: {raw_diasf_pct:+.0f}% (bizonyosság: {diasf_conf}%)")
             if diasf_reasons:
                 lines.append(f"  Indok: {'; '.join(diasf_reasons)}.")
             else:
@@ -383,7 +383,7 @@ def build_advice(
         next_hints.append("tolj el az ablak kezdetét 2–3 órával későbbre a tiszta IOB-hoz")
 
     if need_correction_window or diasf_conf < 50:
-        next_hints.append("DIASF-hez nézz egy korrekciós/étkezés utáni lecsengő sávot (pl. 09:00–15:00)")
+        next_hints.append("Dynamic ISF Adjustment Factor %-hoz nézz egy korrekciós/étkezés utáni lecsengő sávot (pl. 09:00–15:00)")
 
     if total_days == 1 and not iob_distorted and not need_correction_window and (baz_conf < 75 or diasf_conf < 75):
         next_hints.append("stabilabb eredményhez futtasd az elmúlt 3–5 napra is")
