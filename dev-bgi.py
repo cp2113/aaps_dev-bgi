@@ -36,7 +36,8 @@ TARGET_MMOL = 5.5
 FETCH_ENTRIES = True        # True: valós 5 perces CGM delta az entries.json-ból
 DEV_SOURCE = 'entries'      # 'entries' (valós delta - BGI) vagy 'reason' (AAPS Dev / 6)
 DEV_SMOOTH_SLOTS = 3        # 1 = nyers 5 perces, 3 = 15 perces résmentes simítás az entries-DEV-re
-EXCLUDE_TEMP_TARGET = False # True: kizárja azokat a pontokat, ahol aktív Temp Target futott
+EXCLUDE_TEMP_TARGET = False # True: kizárja azokat a pontokat, ahol |TT - TARGET_MMOL| > TT_IGNORE_TOLERANCE_MMOL
+TT_IGNORE_TOLERANCE_MMOL = 0.5  # Ennél kisebb TT eltérés (pl. 5,4 a 5,5 helyett) nem számít valódi TT-nek
 SHOW_BASAL_VS_TBR = True    # True: profile.json + TBR összevetés a diagnosztikai ábrán és CSV-ben
 
 IOB_MODE = 'loop'  # Csak loop támogatott; 'history' még nem rekonstruált!
@@ -295,6 +296,10 @@ def active_temp_target(ms, tt_events, tt_times):
     return mid
 
 
+def is_significant_tt(tt_val):
+    return tt_val is not None and abs(tt_val - TARGET_MMOL) > TT_IGNORE_TOLERANCE_MMOL
+
+
 def build_temp_basals(treatments):
     events = []
     for t in treatments:
@@ -424,7 +429,7 @@ def collect_tt_spans(devices, tt_events, tt_times, lo, hi):
         stamp = datetime.fromtimestamp(t / 1000, TZ)
         if not START_HOUR <= stamp.hour < END_HOUR:
             continue
-        if active_temp_target(t, tt_events, tt_times) is not None:
+        if is_significant_tt(active_temp_target(t, tt_events, tt_times)):
             slots.add(stamp.hour * 60 + stamp.minute // SLOT_MINUTES * SLOT_MINUTES)
     return slots_to_spans(slots, SLOT_MINUTES)
 
@@ -574,7 +579,7 @@ def main():
         if abs(profile[1] - 100) > .01:
             stats['profil_szazalek_modositott'] += 1
             continue
-        if EXCLUDE_TEMP_TARGET and tt_val is not None:
+        if EXCLUDE_TEMP_TARGET and is_significant_tt(tt_val):
             stats['temp_target_aktiv'] += 1
             continue
         bg, iob = numeric(payload['bg']), numeric(payload['IOB'])
@@ -718,11 +723,7 @@ def main():
         for idx, (a, b) in enumerate(spans):
             left.axvspan(a, b, color='lightgray', alpha=.35, zorder=0,
                          label='kizárva: profil ≠ 100%' if idx == 0 else '_nolegend_')
-        tt_slots = {
-            f['slot'] for f in forecasts
-            if f.get('targetBG') is not None and abs(f['targetBG'] - TARGET_MMOL) > 1.0
-        }
-        tt_spans = slots_to_spans(tt_slots, SLOT_MINUTES)
+        tt_spans = collect_tt_spans(devices, tt_events, tt_times, lo, hi)
         for idx, (a, b) in enumerate(tt_spans):
             left.axvspan(a, b, color='gold', alpha=.20, zorder=0,
                          label=('kizárva: Temp Target' if EXCLUDE_TEMP_TARGET else 'Temp Target aktív')
