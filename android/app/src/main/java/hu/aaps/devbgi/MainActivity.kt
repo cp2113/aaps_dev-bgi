@@ -26,6 +26,7 @@ class MainActivity : AppCompatActivity() {
     private val executor = Executors.newSingleThreadExecutor()
     private var mainPngPath: String = ""
     private var iobPngPath: String = ""
+    private var basalHtml: String = ""
     private var activeTabId: Int = R.id.btnTabMain
 
     private lateinit var etStartDate: EditText
@@ -42,8 +43,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var scrollAdvice: ScrollView
     private lateinit var tvAdvice: TextView
-    private lateinit var scrollLog: ScrollView
-    private lateinit var tvLog: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,8 +62,6 @@ class MainActivity : AppCompatActivity() {
         webView = findViewById(R.id.webView)
         scrollAdvice = findViewById(R.id.scrollAdvice)
         tvAdvice = findViewById(R.id.tvAdvice)
-        scrollLog = findViewById(R.id.scrollLog)
-        tvLog = findViewById(R.id.tvLog)
 
         webView.settings.apply {
             allowFileAccess = true
@@ -175,7 +172,8 @@ class MainActivity : AppCompatActivity() {
                 JSONObject().apply {
                     put("ok", false)
                     put("log", e.stackTraceToString())
-                    put("advice", "Hiba miatt nem készült elemzés.")
+                    put("advice", "Hiba történt:\n\n" + e.stackTraceToString())
+                    put("basal_html", "")
                     put("main_png", "")
                     put("iob_png", "")
                 }.toString()
@@ -188,16 +186,15 @@ class MainActivity : AppCompatActivity() {
 
                 val obj = JSONObject(resultJson)
                 val ok = obj.optBoolean("ok", false)
-                val logText = obj.optString("log", "")
                 val adviceText = obj.optString("advice", "")
+                basalHtml = obj.optString("basal_html", "")
                 mainPngPath = obj.optString("main_png", "")
                 iobPngPath = obj.optString("iob_png", "")
 
-                tvLog.text = if (logText.isNotEmpty()) logText else "(nincs konzol kimenet)"
                 tvAdvice.text = if (adviceText.isNotEmpty()) adviceText else "(nincs elemzés)"
                 tvStatus.text = when {
-                    !ok -> "Hiba történt — lásd a Konzol fület."
-                    mainPngPath.isEmpty() -> "Lefutott, de nincs elegendő adat (lásd Elemzés/Konzol)."
+                    !ok -> "Hiba történt — lásd az Elemzés fület."
+                    mainPngPath.isEmpty() -> "Lefutott, de nincs elegendő adat (lásd Elemzés)."
                     else -> "Kész: $startDate – $endDate ($startHour:00–$endHour:00)"
                 }
                 renderActiveTab()
@@ -211,20 +208,14 @@ class MainActivity : AppCompatActivity() {
             R.id.btnTabIob -> showPng(iobPngPath)
             R.id.btnTabAdvice -> {
                 webView.visibility = View.GONE
-                scrollLog.visibility = View.GONE
                 scrollAdvice.visibility = View.VISIBLE
             }
-            R.id.btnTabLog -> {
-                webView.visibility = View.GONE
-                scrollAdvice.visibility = View.GONE
-                scrollLog.visibility = View.VISIBLE
-            }
+            R.id.btnTabBasal -> showHtml(basalHtml)
         }
     }
 
     private fun showPng(path: String) {
         scrollAdvice.visibility = View.GONE
-        scrollLog.visibility = View.GONE
         webView.visibility = View.VISIBLE
         if (path.isEmpty() || !File(path).exists()) {
             webView.loadData(
@@ -244,6 +235,20 @@ class MainActivity : AppCompatActivity() {
             </html>
         """.trimIndent()
         webView.loadDataWithBaseURL("file://${file.parent}/", html, "text/html", "utf-8", null)
+    }
+
+    private fun showHtml(html: String) {
+        scrollAdvice.visibility = View.GONE
+        webView.visibility = View.VISIBLE
+        if (html.isEmpty()) {
+            webView.loadData(
+                "<html><body style='font-family:sans-serif;padding:24px;color:#555;'>Futtasd az elemzést a bázisütemek kiszámításához.</body></html>",
+                "text/html",
+                "utf-8"
+            )
+            return
+        }
+        webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
     }
 
     override fun onDestroy() {
