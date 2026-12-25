@@ -6,6 +6,7 @@ import os
 import traceback
 
 import matplotlib.pyplot as plt
+import pandas as pd
 import dev_bgi_orig
 import diag_advisor
 
@@ -91,6 +92,37 @@ def _fetch_latest_devicestatus(start_date, end_date, start_hour, end_hour):
     return best_info
 
 
+def _save_24h_profile_basal(output_dir, end_date):
+    profile_name = ""
+    csv_path = os.path.join(output_dir, dev_bgi_orig.OUTPUT_CSV)
+    if os.path.exists(csv_path):
+        try:
+            df_tmp = pd.read_csv(csv_path)
+            if not df_tmp.empty and "profile" in df_tmp.columns:
+                profs = df_tmp["profile"].dropna().astype(str).str.strip()
+                profs = profs[profs != ""]
+                if not profs.empty:
+                    profile_name = str(profs.iloc[-1])
+        except Exception:
+            pass
+
+    prof_docs, prof_times = dev_bgi_orig.fetch_profiles()
+    if not prof_docs:
+        return {}
+
+    end_day = dev_bgi_orig.parse_day(end_date)
+    sched = {}
+    for h in range(24):
+        h_ms = dev_bgi_orig.to_ms(end_day.replace(hour=h, minute=30, second=0, microsecond=0))
+        val = dev_bgi_orig.scheduled_basal_at(h_ms, profile_name, 100.0, prof_docs, prof_times)
+        if val is not None:
+            sched[str(h)] = round(float(val), 4)
+
+    with open(os.path.join(output_dir, "profile_basal_24h.json"), "w", encoding="utf-8") as f:
+        json.dump(sched, f, ensure_ascii=False)
+    return sched
+
+
 def run_analysis(
     output_dir: str,
     start_date: str,
@@ -113,6 +145,7 @@ def run_analysis(
         dev_bgi_orig.OUTPUT_FORECAST_CSV,
         dev_bgi_orig.OUTPUT_FORECAST_AVG_CSV,
         "latest_status.json",
+        "profile_basal_24h.json",
     ):
         fpath = os.path.join(output_dir, fname)
         if os.path.exists(fpath):
@@ -153,13 +186,26 @@ def run_analysis(
         except Exception:
             pass
 
+        try:
+            _save_24h_profile_basal(output_dir, clean_end)
+        except Exception:
+            pass
+
+        target_mmol = float(getattr(dev_bgi_orig, "TARGET_MMOL", 5.5))
         advice_text = diag_advisor.build_advice(
             output_dir=output_dir,
             start_date=clean_start,
             end_date=clean_end,
             start_hour=int(start_hour),
             end_hour=int(end_hour),
-            target_mmol=float(getattr(dev_bgi_orig, "TARGET_MMOL", 5.5)),
+            target_mmol=target_mmol,
+        )
+        basal_html = diag_advisor.build_basal_table_html(
+            output_dir=output_dir,
+            start_date=clean_start,
+            end_date=clean_end,
+            start_hour=int(start_hour),
+            end_hour=int(end_hour),
         )
         main_png = os.path.join(output_dir, dev_bgi_orig.OUTPUT_PNG)
         iob_png = os.path.join(output_dir, dev_bgi_orig.OUTPUT_IOB_PNG)
@@ -168,17 +214,20 @@ def run_analysis(
                 "ok": True,
                 "log": buf.getvalue(),
                 "advice": advice_text,
+                "basal_html": basal_html,
                 "main_png": main_png if os.path.exists(main_png) else "",
                 "iob_png": iob_png if os.path.exists(iob_png) else "",
             },
             ensure_ascii=False,
         )
     except Exception:
+        err_trace = traceback.format_exc()
         return json.dumps(
             {
                 "ok": False,
-                "log": buf.getvalue() + "\nHIBA:\n" + traceback.format_exc(),
-                "advice": "Hiba miatt nem készült elemzés — ellenőrizd a Konzol fület.",
+                "log": buf.getvalue() + "\nHIBA:\n" + err_trace,
+                "advice": "Hiba történt a lekérdezés közben:\n\n" + err_trace,
+                "basal_html": "",
                 "main_png": "",
                 "iob_png": "",
             },
