@@ -205,8 +205,8 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:maxLines="1"
-                android:paddingLeft="4dp"
-                android:paddingRight="4dp"
+                android:paddingLeft="2dp"
+                android:paddingRight="2dp"
                 android:text="Fő ábra"
                 android:textSize="11sp" />
 
@@ -217,8 +217,8 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:maxLines="1"
-                android:paddingLeft="4dp"
-                android:paddingRight="4dp"
+                android:paddingLeft="2dp"
+                android:paddingRight="2dp"
                 android:text="IOB/BAZ"
                 android:textSize="11sp" />
 
@@ -229,21 +229,21 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:maxLines="1"
-                android:paddingLeft="4dp"
-                android:paddingRight="4dp"
+                android:paddingLeft="2dp"
+                android:paddingRight="2dp"
                 android:text="Elemzés"
                 android:textSize="11sp" />
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnTabLog"
+                android:id="@+id/btnTabBasal"
                 style="?attr/materialButtonOutlinedStyle"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:maxLines="1"
-                android:paddingLeft="4dp"
-                android:paddingRight="4dp"
-                android:text="Konzol"
+                android:paddingLeft="2dp"
+                android:paddingRight="2dp"
+                android:text="Bázisütem"
                 android:textSize="11sp" />
         </com.google.android.material.button.MaterialButtonToggleGroup>
 
@@ -273,23 +273,6 @@
                     android:lineSpacingExtra="3dp"
                     android:textIsSelectable="true"
                     android:textSize="13sp" />
-            </ScrollView>
-
-            <ScrollView
-                android:id="@+id/scrollLog"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:background="#F6F6F6"
-                android:padding="8dp"
-                android:visibility="gone">
-
-                <TextView
-                    android:id="@+id/tvLog"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:fontFamily="monospace"
-                    android:textIsSelectable="true"
-                    android:textSize="11sp" />
             </ScrollView>
         </FrameLayout>
     </LinearLayout>
